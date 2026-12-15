@@ -57,7 +57,7 @@ extern void horizon_pin_current_thread( ULONG_PTR requested_mask );
 extern void *horizon_anon_mmap_fixed( void *start, size_t size, int prot, int flags );
 extern void *horizon_anon_mmap_alloc( size_t size, int prot );
 extern int horizon_pipe( int fd[2] );
-extern void horizon_server_queue_fd( int fd, unsigned int handle );
+extern int horizon_server_queue_fd( int fd, unsigned int handle );
 extern int horizon_server_take_client_fd( unsigned int *handle );
 extern unsigned int horizon_server_protocol_version(void);
 extern int horizon_server_connect(void);

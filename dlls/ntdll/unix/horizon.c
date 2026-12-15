@@ -4685,17 +4685,21 @@ static void horizon_fd_queue_push( struct horizon_fd_queue *queue, int fd, unsig
     pthread_mutex_unlock( &queue->mutex );
 }
 
-static void horizon_fd_queue_push_dup( struct horizon_fd_queue *queue, int fd, unsigned int handle )
+/* Returns the copy's slot in libsysbase's table, or -1 when the table is full. */
+static int horizon_fd_queue_push_dup( struct horizon_fd_queue *queue, int fd, unsigned int handle )
 {
     int passed_fd = dup( fd );
 
-    if (passed_fd == -1)
-    {
-        fprintf( stderr, "wine: failed to duplicate Horizon server fd: %s\n", strerror(errno) );
-        exit(1);
-    }
+    if (passed_fd != -1) horizon_fd_queue_push( queue, passed_fd, handle );
+    return passed_fd;
+}
 
-    horizon_fd_queue_push( queue, passed_fd, handle );
+/* For the descriptors of the server's own pipes, which nothing works without. */
+static void horizon_fd_queue_push_required( struct horizon_fd_queue *queue, int fd, unsigned int handle )
+{
+    if (horizon_fd_queue_push_dup( queue, fd, handle ) != -1) return;
+    fprintf( stderr, "wine: no free descriptor to duplicate a Horizon server fd.\n" );
+    exit(1);
 }
 
 static int horizon_fd_queue_pop( struct horizon_fd_queue *queue, unsigned int *handle )
@@ -4718,9 +4722,9 @@ static int horizon_fd_queue_pop( struct horizon_fd_queue *queue, unsigned int *h
     return fd;
 }
 
-void horizon_server_queue_fd( int fd, unsigned int handle )
+int horizon_server_queue_fd( int fd, unsigned int handle )
 {
-    horizon_fd_queue_push_dup( &horizon_server_to_client_fds, fd, handle );
+    return horizon_fd_queue_push_dup( &horizon_server_to_client_fds, fd, handle );
 }
 
 int horizon_server_take_client_fd( unsigned int *handle )
@@ -11583,12 +11587,19 @@ static int horizon_server_handle_get_handle_unix_name( struct horizon_server_con
     return ret;
 }
 
+/* A cached copy holds a slot of libsysbase's 1,024 for as long as its handle is
+ * open, next to the server's own. The lowest free slot is the one handed out,
+ * so a copy that lands here found everything below in use: from then on files
+ * are not cached, and the other half is left for more files and threads. */
+#define HORIZON_FD_CACHE_SLOTS 512
+
 static int horizon_server_handle_get_handle_fd( struct horizon_server_connection *connection,
                                                 const unsigned char *message )
 {
     const struct horizon_get_handle_fd_request *request = (const void *)message;
     struct horizon_get_handle_fd_reply reply;
     struct horizon_server_handle_entry *entry;
+    int slot = 0;
 
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
@@ -11611,7 +11622,7 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
         reply.cacheable = 1;
         reply.access = FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA;
         reply.options = entry->object->file_options;
-        horizon_server_queue_fd( entry->object->file_fd, request->handle );
+        slot = horizon_server_queue_fd( entry->object->file_fd, request->handle );
     }
     else if (entry->object->type == HORIZON_SERVER_OBJECT_NAMED_PIPE)
     {
@@ -11619,23 +11630,30 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
         reply.cacheable = 1;
         reply.access = entry->object->file_access;
         reply.options = entry->object->file_options;
-        horizon_server_queue_fd( entry->object->file_fd, request->handle );
+        slot = horizon_server_queue_fd( entry->object->file_fd, request->handle );
     }
     else
     {
         reply.type = HORIZON_FD_TYPE_FILE;
+        slot = horizon_server_queue_fd( entry->object->file_fd, request->handle );
         /* The client's cached copy shares this fd's position (libsysbase's dup) and
          * keeps the file open, and Horizon cannot rename or delete an open file.
          * So only a handle that can neither write nor delete is cached. The Sims
          * seeks in its .far archives over two million times while it loads, and
          * each seek without the cache is a round trip to this thread. */
-        reply.cacheable = !(entry->object->file_access & 0x00010006u) && /* DELETE, WRITE_DATA, APPEND_DATA */
+        reply.cacheable = slot < HORIZON_FD_CACHE_SLOTS &&
+                          !(entry->object->file_access & 0x00010006u) && /* DELETE, WRITE_DATA, APPEND_DATA */
                           !(entry->object->file_options & 0x00001000u);  /* FILE_DELETE_ON_CLOSE */
         reply.access = entry->object->file_access;
         reply.options = entry->object->file_options;
-        horizon_server_queue_fd( entry->object->file_fd, request->handle );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (slot == -1)
+    {
+        /* Nothing was passed, so the client must not wait for it or keep the failure. */
+        reply.header.error = HORIZON_STATUS_TOO_MANY_OPENED_FILES;
+        reply.cacheable = 0;
+    }
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
@@ -17347,7 +17365,7 @@ int horizon_server_connect(void)
 
     TRACE( "Horizon server bootstrap control fd %d request read fd %d write fd %d version %u.\n",
            control_pipe[0], request_pipe[0], request_pipe[1], horizon_server_protocol_version() );
-    horizon_server_queue_fd( request_pipe[1], horizon_server_protocol_version() );
+    horizon_fd_queue_push_required( &horizon_server_to_client_fds, request_pipe[1], horizon_server_protocol_version() );
     close( request_pipe[1] );
 
     return control_pipe[0];
@@ -17355,7 +17373,7 @@ int horizon_server_connect(void)
 
 void horizon_server_send_fd( int fd )
 {
-    horizon_fd_queue_push_dup( &horizon_client_to_server_fds, fd, 0 );
+    horizon_fd_queue_push_required( &horizon_client_to_server_fds, fd, 0 );
 }
 
 int horizon_server_receive_fd( unsigned int *handle )
