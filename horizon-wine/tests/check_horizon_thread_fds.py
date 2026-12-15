@@ -47,8 +47,11 @@ struct horizon_server_object {
     struct horizon_user_apc *apc_first, *apc_last;
     struct horizon_completion_queue completion;
     void *reg_key;
-    char *file_name, *dir_mask, *name;
+    char *file_name, *dir_mask, *name, *mapping_version;
 };
+static void horizon_server_publish_hooks_locked(struct horizon_msgq *queue) { (void)queue; }
+static void horizon_file_locks_release_locked(struct horizon_server_object *o) { (void)o; }
+static void horizon_server_free_dir_names(struct horizon_server_object *o) { (void)o; }
 static struct horizon_server_object *horizon_server_threads;
 static unsigned horizon_server_running_threads;
 static struct { unsigned thread_objects; } horizon_lifecycle;

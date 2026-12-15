@@ -108,6 +108,9 @@ static int horizon_server_write_status(int fd, unsigned int status)
     return horizon_server_write_reply(fd, &reply, sizeof(reply), NULL, 0);
 }
 static int horizon_nsi_device_name(const unsigned char *name, unsigned int size) { (void)name; (void)size; return 0; }
+static int horizon_null_device_name(const unsigned char *name, unsigned int size) { (void)name; (void)size; return 0; }
+static unsigned int horizon_server_open_null_device(const void *request, unsigned int *handle)
+{ (void)request; (void)handle; assert(0); return 0; }
 
 #define close byte_close
 @FUNCTIONS@
