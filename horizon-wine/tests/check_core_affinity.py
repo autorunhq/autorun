@@ -201,9 +201,10 @@ functions = "".join(definition(name) for name in (
     "wine_nx_four_cores_available", "wine_nx_thread_configure_cores", "offload_thread_locked",
     "restore_thread_locked", "migrate_shader_locked", "wine_nx_thread_set_name", "wine_nx_thread_set_affinity",
     "wine_nx_thread_register", "wine_nx_thread_affinity_fixed", "wine_nx_thread_balance"))
+affinities = re.search(r"^enum nx_shader_affinity\n\{.*?^\};\n", source, re.M | re.S)[0]
 with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
     c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
-    c.write_text(fixture + definition("nx_prof_thread", True) + globals_ + functions + test)
+    c.write_text(fixture + affinities + definition("nx_prof_thread", True) + globals_ + functions + test)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
                     "-I" + str(root / "horizon-wine/source"), str(c), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=15)
