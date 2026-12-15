@@ -114,6 +114,117 @@ static inline unsigned int horizon_thread_suspend( struct horizon_thread_state *
     return 0;
 }
 
+/* Where a Windows thread is, for SuspendThread and TerminateThread. One word holds
+ * what was asked of the thread and its place, so every change is a single atomic
+ * step and neither side can miss the other's.
+ *
+ * Horizon has no signals, so a thread that waits in the runtime cannot be reached,
+ * and one that runs there may hold a lock the caller needs next. Both count as in
+ * the kernel, as on Windows: the thread is held there at once, with the registers
+ * it made the call with, and stops when it would go back to the program. */
+#define HORIZON_STOP_SUSPEND 0x1  /* asked to stop */
+#define HORIZON_STOP_END     0x2  /* asked to end: nothing holds it any more */
+#define HORIZON_STOP_KERNEL  0x4  /* in a system call, or in a call into a Unix library */
+#define HORIZON_STOP_HELD    0x8  /* suspended there, until it is let go */
+
+struct horizon_stop_state
+{
+    int word;
+    int exit_code;        /* with HORIZON_STOP_END */
+    const void *frame;    /* the registers it entered the kernel with; the thread's own unless HELD */
+    const void *changed;  /* the ones to go on with instead, from SetThreadContext */
+};
+
+typedef int (*horizon_stop_wait)( const int *addr, int value, long long timeout_ns );
+typedef void (*horizon_stop_wake)( const int *addr, int count );
+
+/* The thread itself is about to run the runtime's code. Returns 1 if it was given
+ * other registers while it was held on its way in: the call is not to be made. */
+static inline int horizon_stop_enter( struct horizon_stop_state *stop, const void *frame, horizon_stop_wait wait )
+{
+    int word;
+
+    __atomic_store_n( &stop->frame, frame, __ATOMIC_RELEASE );
+    word = __atomic_or_fetch( &stop->word, HORIZON_STOP_KERNEL, __ATOMIC_SEQ_CST );
+    while ((word & HORIZON_STOP_SUSPEND) && !(word & HORIZON_STOP_END))
+    {
+        if (!(word & HORIZON_STOP_HELD))
+        {
+            if (__atomic_compare_exchange_n( &stop->word, &word, word | HORIZON_STOP_HELD, 0,
+                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) word |= HORIZON_STOP_HELD;
+            continue;
+        }
+        wait( &stop->word, word, -1 );
+        word = __atomic_load_n( &stop->word, __ATOMIC_SEQ_CST );
+    }
+    return __atomic_load_n( &stop->changed, __ATOMIC_SEQ_CST ) != NULL;
+}
+
+/* The thread itself is about to go back to the program; it waits here while it is
+ * suspended. Returns the registers to go on with, if they are not the call's. */
+static inline const void *horizon_stop_leave( struct horizon_stop_state *stop, horizon_stop_wait wait )
+{
+    int word = HORIZON_STOP_KERNEL;
+
+    while (!__atomic_compare_exchange_n( &stop->word, &word,
+                                         word & ~(HORIZON_STOP_KERNEL | HORIZON_STOP_HELD), 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+    {
+        while ((word & (HORIZON_STOP_SUSPEND | HORIZON_STOP_HELD)) && !(word & HORIZON_STOP_END))
+        {
+            if (!(word & HORIZON_STOP_HELD))
+            {
+                if (__atomic_compare_exchange_n( &stop->word, &word, word | HORIZON_STOP_HELD, 0,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) word |= HORIZON_STOP_HELD;
+                continue;
+            }
+            wait( &stop->word, word, -1 );
+            word = __atomic_load_n( &stop->word, __ATOMIC_SEQ_CST );
+        }
+    }
+    stop->frame = NULL;
+    /* Taken out of the kernel, where nobody holds the thread and writes them again. */
+    if (!__atomic_load_n( &stop->changed, __ATOMIC_SEQ_CST )) return NULL;
+    return __atomic_exchange_n( &stop->changed, NULL, __ATOMIC_SEQ_CST );
+}
+
+/* Another thread asks; waking it ends a sleep or an alert wait early, never wrongly. */
+static inline void horizon_stop_request( struct horizon_stop_state *stop, int set, int clear, int exit_code,
+                                         horizon_stop_wake wake )
+{
+    if (set & HORIZON_STOP_END) stop->exit_code = exit_code;
+    if (set) __atomic_fetch_or( &stop->word, set, __ATOMIC_SEQ_CST );
+    if (clear) __atomic_fetch_and( &stop->word, ~clear, __ATOMIC_SEQ_CST );
+    if (set | clear) wake( &stop->word, -1 );
+}
+
+/* Holds a suspended thread that is in the kernel. Returns 0 if it is not there. While
+ * it is held its frame does not go away, and neither does *changed. */
+static inline int horizon_stop_hold( struct horizon_stop_state *stop, const void **frame, int *changed )
+{
+    int word = __atomic_load_n( &stop->word, __ATOMIC_SEQ_CST );
+
+    for (;;)
+    {
+        if (!(word & HORIZON_STOP_SUSPEND) || (word & HORIZON_STOP_END) || !(word & HORIZON_STOP_KERNEL)) return 0;
+        if (word & HORIZON_STOP_HELD) break;
+        if (__atomic_compare_exchange_n( &stop->word, &word, word | HORIZON_STOP_HELD, 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) break;
+    }
+    *frame = __atomic_load_n( &stop->frame, __ATOMIC_ACQUIRE );
+    *changed = __atomic_load_n( &stop->changed, __ATOMIC_SEQ_CST ) != NULL;
+    return 1;
+}
+
+/* Lets it go, with other registers if changed is set. The request is withdrawn first. */
+static inline void horizon_stop_release( struct horizon_stop_state *stop, const void *changed,
+                                         horizon_stop_wake wake )
+{
+    if (changed) __atomic_store_n( &stop->changed, changed, __ATOMIC_SEQ_CST );
+    __atomic_fetch_and( &stop->word, ~HORIZON_STOP_HELD, __ATOMIC_SEQ_CST );
+    wake( &stop->word, -1 );
+}
+
 struct horizon_mutex_state
 {
     unsigned int owner;  /* owning tid, 0 when free */

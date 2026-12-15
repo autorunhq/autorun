@@ -3337,6 +3337,7 @@ u32 __nx_applet_exit_mode = 0;
 static jmp_buf quit_jump;
 static int quit_jump_ready;
 static char own_nro[512];
+extern void horizon_server_unpause_threads(void);  /* dlls/ntdll/unix/horizon.c */
 
 static int launcher_schedule_restart(void)
 {
@@ -3387,6 +3388,8 @@ void wine_nx_quit_point( void )
         wine_nx_thread_parked( 0 );
         return;
     }
+    /* A thread the program suspended has to run to get there. */
+    horizon_server_unpause_threads();
     /* The thread that started the program waits here, inside the system call it
      * was making, for the others to park. */
     for (i = 0; i < 500; i++)

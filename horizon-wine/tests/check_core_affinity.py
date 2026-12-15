@@ -27,6 +27,7 @@ fixture = r'''
 #include <stdio.h>
 #include <stdarg.h>
 #include "thread_profile.h"
+#include "horizon_threads.h"
 typedef uint64_t u64;
 typedef uint32_t u32, Handle, Result;
 typedef int32_t s32;
@@ -87,6 +88,7 @@ static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int four_cores_enabled;
 int wine_nx_balance_enabled = 1;
 static __thread int affinity_fixed;
+static __thread struct horizon_stop_state *horizon_stop_self;
 '''
 test = r'''
 int main(void) {
@@ -206,5 +208,6 @@ with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
     c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
     c.write_text(fixture + affinities + definition("nx_prof_thread", True) + globals_ + functions + test)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
-                    "-I" + str(root / "horizon-wine/source"), str(c), "-o", str(exe)], check=True)
+                    "-I" + str(root / "horizon-wine/source"), "-I" + str(root / "dlls/ntdll/unix"),
+                    "-Wno-unused-function", str(c), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=15)

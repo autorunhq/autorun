@@ -27,6 +27,7 @@
 #include <switch.h>
 
 #include "thread_profile.h"
+#include "../../dlls/ntdll/unix/horizon_threads.h"
 
 #define NX_PROF_MAX_THREADS  128
 #define NX_PROF_TARGETS      4
@@ -68,6 +69,7 @@ struct nx_prof_thread
     u64 app_mask;
     uint64_t teb;
     uint64_t last_ticks, balance_ticks;
+    struct horizon_stop_state stop;  /* Windows threads: SuspendThread and TerminateThread */
 };
 
 /* horizon.c: a moved Wine thread's server connection thread follows it. */
@@ -107,6 +109,12 @@ static int profiling;
 /* The runtime's image: __start__ is an absolute 0, so the base comes from the
  * kernel's view of the code mapping. */
 static uintptr_t runtime_base, runtime_end;
+
+/* The calling thread's entry in the registry; NULL for a thread that is not a Windows one. */
+__thread struct horizon_stop_state *horizon_stop_self;
+
+extern int horizon_futex_wait( const int *addr, int value, long long timeout_ns );
+extern void horizon_futex_wake( const int *addr, int count );
 
 extern Result __real_svcSetThreadCoreMask( Handle handle, s32 core, u32 mask );
 
@@ -317,6 +325,7 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         registry[slot].teb = (uintptr_t)teb;
         registry[slot].fixed = affinity_fixed;
         registry[slot].last_ticks = registry[slot].balance_ticks = thread_ticks( handle );
+        horizon_stop_self = kind == 'w' ? &registry[slot].stop : NULL;
         if (kind == 'c')
         {
             snprintf( registry[slot].name, sizeof(registry[slot].name), "compositor" );
@@ -383,6 +392,7 @@ void wine_nx_thread_unregister( void )
     pthread_mutex_lock( &registry_mutex );
     for (i = 0; i < NX_PROF_MAX_THREADS; i++)
         if (registry[i].handle == handle) registry[i].handle = 0;
+    horizon_stop_self = NULL;
     pthread_mutex_unlock( &registry_mutex );
     pthread_mutex_lock( &profile_mutex );
     for (i = 0; i < NX_PROF_TARGETS; i++)
@@ -393,6 +403,74 @@ void wine_nx_thread_unregister( void )
 static int in_runtime( uint64_t address )
 {
     return address - runtime_base < runtime_end - runtime_base;
+}
+
+static struct nx_prof_thread *windows_thread_locked( const void *teb, unsigned int tid )
+{
+    unsigned int i;
+
+    for (i = 0; teb && i < NX_PROF_MAX_THREADS; i++)
+        if (registry[i].handle && registry[i].kind == 'w' && registry[i].teb == (uintptr_t)teb &&
+            registry[i].tid == tid) return &registry[i];
+    return NULL;
+}
+
+/* The server's side of struct horizon_stop_state. Each returns 0 once the thread has ended. */
+int wine_nx_thread_stop_request( const void *teb, unsigned int tid, int set, int clear, int exit_code,
+                                 Handle *handle )
+{
+    struct nx_prof_thread *thread;
+
+    pthread_mutex_lock( &registry_mutex );
+    if ((thread = windows_thread_locked( teb, tid )))
+    {
+        horizon_stop_request( &thread->stop, set, clear, exit_code, horizon_futex_wake );
+        if (handle) *handle = thread->handle;
+    }
+    pthread_mutex_unlock( &registry_mutex );
+    return thread != NULL;
+}
+
+int wine_nx_thread_hold( const void *teb, unsigned int tid, const void **frame, int *changed )
+{
+    struct nx_prof_thread *thread;
+    int held;
+
+    pthread_mutex_lock( &registry_mutex );
+    held = (thread = windows_thread_locked( teb, tid )) && horizon_stop_hold( &thread->stop, frame, changed );
+    pthread_mutex_unlock( &registry_mutex );
+    return held;
+}
+
+int wine_nx_thread_release( const void *teb, unsigned int tid, const void *changed )
+{
+    struct nx_prof_thread *thread;
+
+    pthread_mutex_lock( &registry_mutex );
+    if ((thread = windows_thread_locked( teb, tid ))) horizon_stop_release( &thread->stop, changed, horizon_futex_wake );
+    pthread_mutex_unlock( &registry_mutex );
+    return thread != NULL;
+}
+
+/* Whether an address is the runtime's own code. A thread paused there may hold any
+ * lock, the registry's and malloc's included, so this takes none. */
+int wine_nx_in_runtime_code( uint64_t address )
+{
+    MemoryInfo info;
+    u32 page;
+
+    if (!runtime_end)
+    {
+        if (R_FAILED( svcQueryMemory( &info, &page, (u64)(uintptr_t)&wine_nx_in_runtime_code ) )) return 1;
+        runtime_base = info.addr;
+        runtime_end = (uintptr_t)__end__;
+    }
+    return in_runtime( address );
+}
+
+int wine_nx_thread_pause_granted( void )
+{
+    return envIsSyscallHinted( 0x32 ) && envIsSyscallHinted( 0x33 );
 }
 
 static uint64_t read_word( uint64_t address )

@@ -48,6 +48,7 @@ struct horizon_server_object {
     struct horizon_completion_queue completion;
     void *reg_key;
     char *file_name, *dir_mask, *name, *mapping_version;
+    void *frozen_context, *held_contexts;
 };
 static void horizon_server_publish_hooks_locked(struct horizon_msgq *queue) { (void)queue; }
 static void horizon_file_locks_release_locked(struct horizon_server_object *o) { (void)o; }

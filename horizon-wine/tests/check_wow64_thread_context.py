@@ -33,11 +33,33 @@ static WOW64_CPURESERVED cpu = {0, IMAGE_FILE_MACHINE_I386};
 static I386_CONTEXT saved;
 static unsigned queries, comparisons;
 static NTSTATUS query_error;
-struct thread_data {};
-static struct thread_data thread_data;
+struct thread_data { TEB *teb; };
+static struct thread_data thread_data = { &teb };
+struct teb_data { struct thread_data *thread; };
 static struct thread_data *get_thread_data(void) { return &thread_data; }
+/* Another thread of the program, by the handle 16: its registers are in its own area. */
+static struct thread_data other_data;
+static TEB other_teb;
+static WOW64_CPURESERVED other_cpu = {0, IMAGE_FILE_MACHINE_I386};
+static I386_CONTEXT other_saved;
+static unsigned stops;
+static NTSTATUS info_error;
+#define wine_server_obj_handle(handle) (handle)
+#define wine_server_get_ptr(ptr) (ptr)
+#define wine_server_call(req) (info_error)
+#define SERVER_START_REQ(name) do { struct { HANDLE handle; unsigned access; } message, *req = &message; \
+                                    struct { TEB *teb; } answer = { &other_teb }, *reply = &answer;
+#define SERVER_END_REQ (void)message; } while (0)
+static NTSTATUS get_thread_context(HANDLE handle, void *context, BOOL *self, USHORT machine) {
+    assert(handle == (HANDLE)16 && ((CONTEXT *)context)->ContextFlags && machine == IMAGE_FILE_MACHINE_ARM64);
+    *self = FALSE;
+    stops++;
+    return STATUS_SUCCESS;
+}
 static void *get_cpu_area(struct thread_data *data, USHORT machine) {
-    assert(data == &thread_data && machine == IMAGE_FILE_MACHINE_I386);
+    assert(machine == IMAGE_FILE_MACHINE_I386);
+    if (data == &other_data) return &other_saved;
+    assert(data == &thread_data);
     return &saved;
 }
 NTSTATUS WINAPI NtCompareObjects(HANDLE first, HANDLE second) {
@@ -107,8 +129,19 @@ int main(void) {
     assert(get_thread_wow64_context((HANDLE)12, &ctx, sizeof(ctx)) == STATUS_ACCESS_DENIED);
     assert(!memcmp(&before, &ctx, sizeof(ctx)));
     count = queries;
-    assert(get_thread_wow64_context((HANDLE)16, &ctx, sizeof(ctx)) == STATUS_NOT_IMPLEMENTED);
-    assert(set_thread_wow64_context((HANDLE)16, &ctx, sizeof(ctx)) == STATUS_NOT_IMPLEMENTED);
+    assert(get_thread_wow64_context((HANDLE)16, &ctx, sizeof(ctx)) == STATUS_INVALID_PARAMETER);  /* not started */
+    ((struct teb_data *)&other_teb.GdiTebBatch)->thread = &other_data;
+    other_data.teb = &other_teb;
+    other_teb.TlsSlots[WOW64_TLS_CPURESERVED] = &other_cpu;
+    other_saved = saved;
+    other_saved.Eax = 0x16161616;
+    assert(!get_thread_wow64_context((HANDLE)16, &ctx, sizeof(ctx)) && ctx.Eax == 0x16161616 && stops == 1);
+    ctx.Eax = 0x61616161;
+    assert(!set_thread_wow64_context((HANDLE)16, &ctx, sizeof(ctx)) && other_saved.Eax == 0x61616161 && stops == 2);
+    assert(saved.Eax != 0x61616161);
+    info_error = STATUS_ACCESS_DENIED;
+    assert(get_thread_wow64_context((HANDLE)16, &ctx, sizeof(ctx)) == STATUS_ACCESS_DENIED && stops == 2);
+    info_error = 0;
     assert(get_thread_wow64_context(NULL, &ctx, sizeof(ctx)) == STATUS_INVALID_HANDLE);
     assert(set_thread_wow64_context(NULL, &ctx, sizeof(ctx)) == STATUS_INVALID_HANDLE);
     assert(queries == count);

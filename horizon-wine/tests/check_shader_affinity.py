@@ -21,6 +21,7 @@ fixture = r'''
 #include <stdio.h>
 #include <string.h>
 #include "thread_profile.h"
+#include "horizon_threads.h"
 typedef uint32_t Handle, Result, u32;
 typedef uint64_t u64;
 typedef int32_t s32;
@@ -216,7 +217,7 @@ with tempfile.TemporaryDirectory(prefix='autorun-shader-affinity-') as tmp:
     test.write_text(fixture)
     for profile in (False, True):
         command = [os.environ.get('CC', 'cc'), '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-address', '-pthread',
-                   '-I', str(root / 'horizon-wine/source'), str(test), '-o', str(path / 'affinity')]
+                   '-Wno-unused-function', '-I', str(root / 'dlls/ntdll/unix'), '-I', str(root / 'horizon-wine/source'), str(test), '-o', str(path / 'affinity')]
         command += shlex.split(os.environ.get('CFLAGS', ''))
         if profile:
             command += ['-DWINE_NX_SHADER_PROFILE']

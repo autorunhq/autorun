@@ -700,6 +700,7 @@ struct horizon_fd_queue
 #define HORIZON_STATUS_NO_MEMORY 0xc0000017u
 #define HORIZON_STATUS_OBJECT_TYPE_MISMATCH 0xc0000024u
 #define HORIZON_STATUS_ACCESS_VIOLATION 0xc0000005u
+#define HORIZON_STATUS_THREAD_IS_TERMINATING 0xc000004bu
 #define HORIZON_STATUS_OBJECT_NAME_NOT_FOUND 0xc0000034u
 #define HORIZON_STATUS_OBJECT_NAME_COLLISION 0xc0000035u
 #define HORIZON_STATUS_FILE_IS_A_DIRECTORY 0xc00000bau
@@ -3390,9 +3391,15 @@ struct horizon_server_object
     };
 #ifndef HORIZON_STANDALONE_SYNTAX
     struct context_data *thread_contexts;
+    struct context_data *frozen_context;
+    Handle frozen;
+    struct context_data *held_contexts;
+    unsigned int held_count;
+    int held, held_changed;
 #endif
     unsigned int thread_context_count;
     int thread_context_valid;
+    int ending;
     struct horizon_user_apc *apc_first, *apc_last;
     unsigned int rootdir;
     unsigned int name_len;
@@ -5160,6 +5167,12 @@ static void horizon_server_free_object( struct horizon_server_object *object )
             __atomic_sub_fetch( &horizon_lifecycle.thread_objects, 1, __ATOMIC_RELAXED );
             break;
         }
+#ifndef HORIZON_STANDALONE_SYNTAX
+        free( object->frozen_context );
+        object->frozen_context = NULL;
+        free( object->held_contexts );
+        object->held_contexts = NULL;
+#endif
     }
     while (object->apc_first)
     {
@@ -12854,6 +12867,202 @@ static void horizon_server_set_suspend_doorbell_locked( struct horizon_server_ob
     if (!teb || !(area = teb->ChpeV2CpuAreaInfo) || !area->SuspendDoorbell) return;
     __atomic_store_n( area->SuspendDoorbell, value, __ATOMIC_RELEASE );
 }
+
+/* The thread registry's side (horizon-wine/source/thread_profile.c), and what turns
+ * registers into contexts (signal_arm64.c, thread.c). */
+extern int wine_nx_thread_stop_request( const void *teb, unsigned int tid, int set, int clear, int exit_code,
+                                        Handle *handle ) __attribute__((weak));
+extern int wine_nx_thread_hold( const void *teb, unsigned int tid, const void **frame, int *changed )
+    __attribute__((weak));
+extern int wine_nx_thread_release( const void *teb, unsigned int tid, const void *changed ) __attribute__((weak));
+extern int wine_nx_in_runtime_code( uint64_t address ) __attribute__((weak));
+extern int wine_nx_thread_pause_granted( void ) __attribute__((weak));
+extern void wine_nx_kernel_context( const void *frame, CONTEXT *context );
+extern unsigned int horizon_contexts_to_server( struct context_data server_contexts[2], CONTEXT *context );
+
+static int horizon_server_has_doorbell_locked( struct horizon_server_object *object )
+{
+    TEB *teb = (TEB *)(ULONG_PTR)object->thread.teb;
+
+    return teb && teb->ChpeV2CpuAreaInfo && teb->ChpeV2CpuAreaInfo->SuspendDoorbell;
+}
+
+static const void *horizon_server_teb( const struct horizon_server_object *object )
+{
+    return (const void *)(ULONG_PTR)object->thread.teb;
+}
+
+static int horizon_server_stop_request_locked( struct horizon_server_object *object, int set, int clear,
+                                               int exit_code, Handle *handle )
+{
+    return wine_nx_thread_stop_request && object->thread.teb &&
+           wine_nx_thread_stop_request( horizon_server_teb( object ), object->thread.tid, set, clear, exit_code, handle );
+}
+
+static void horizon_server_publish_contexts_locked( struct horizon_server_object *object,
+                                                    struct context_data *contexts, unsigned int count )
+{
+    object->thread_contexts = contexts;
+    object->thread_context_count = count;
+    object->thread_context_valid = contexts != NULL;
+}
+
+static void horizon_server_context_from_kernel( struct context_data *to, const ThreadContext *from )
+{
+    unsigned int i;
+
+    memset( to, 0, sizeof(*to) );
+    to->machine = IMAGE_FILE_MACHINE_ARM64;
+    to->flags = SERVER_CTX_CONTROL | SERVER_CTX_INTEGER | SERVER_CTX_FLOATING_POINT | SERVER_CTX_TLS |
+                SERVER_CTX_EXEC_SPACE;
+    to->ctl.arm64_regs.sp = from->sp;
+    to->ctl.arm64_regs.pc = from->pc.x;
+    to->ctl.arm64_regs.pstate = from->psr;
+    for (i = 0; i < 18; i++) to->integer.arm64_regs.x0[i] = from->cpu_gprs[i].x;
+    for (i = 0; i < 10; i++) to->integer.arm64_regs.x19[i] = from->cpu_gprs[19 + i].x;
+    to->integer.arm64_regs.x19[10] = from->fp;
+    to->integer.arm64_regs.x19[11] = from->lr;
+    to->tls.arm64_x18 = from->cpu_gprs[18].x;
+    for (i = 0; i < 32; i++) memcpy( &to->fp.arm64_regs.q[i], &from->fpu_gprs[i], sizeof(to->fp.arm64_regs.q[i]) );
+    to->fp.arm64_regs.fpcr = from->fpcr;
+    to->fp.arm64_regs.fpsr = from->fpsr;
+    to->exec_space.space.space = EXEC_SPACE_USERMODE;
+}
+
+/* Pauses a thread that runs the program's code, the x86 emulator's included. In the
+ * runtime's own it may hold any lock, malloc's and the registry's included: it is let
+ * run on at once, and nothing here locks or allocates while it is paused there.
+ * An ARM64EC thread stops at the emulator's next consistent point instead, as only
+ * the emulator can say what its x86 registers are. */
+static int horizon_server_freeze_locked( struct horizon_server_object *object )
+{
+    ThreadContext kernel;
+    Handle handle = 0, again = 0;
+
+    if (!wine_nx_in_runtime_code || !wine_nx_thread_pause_granted || !wine_nx_thread_pause_granted()) return 0;
+    if (horizon_server_has_doorbell_locked( object )) return 0;
+    if (!object->frozen_context && !(object->frozen_context = malloc( sizeof(*object->frozen_context) ))) return 0;
+    if (!horizon_server_stop_request_locked( object, 0, 0, 0, &handle )) return 0;
+    if (R_FAILED( svcSetThreadActivity( handle, ThreadActivity_Paused ) )) return 0;
+    if (R_FAILED( svcGetThreadContext3( &kernel, handle ) ) || wine_nx_in_runtime_code( kernel.pc.x ) ||
+        /* It may have ended before it was paused, and its handle be another's by now. */
+        !horizon_server_stop_request_locked( object, 0, 0, 0, &again ) || again != handle)
+    {
+        svcSetThreadActivity( handle, ThreadActivity_Runnable );
+        return 0;
+    }
+    object->frozen = handle;
+    horizon_server_context_from_kernel( object->frozen_context, &kernel );
+    horizon_server_publish_contexts_locked( object, object->frozen_context, 1 );
+    return 1;
+}
+
+/* Holds a thread that is in the kernel, whether it waits there or runs. */
+static int horizon_server_hold_locked( struct horizon_server_object *object )
+{
+    const void *frame;
+    CONTEXT context;
+    int changed;
+
+    if (!wine_nx_thread_hold || !object->thread.teb) return 0;
+    if (!object->held_contexts && !(object->held_contexts = calloc( 2, sizeof(*object->held_contexts) ))) return 0;
+    if (!wine_nx_thread_hold( horizon_server_teb( object ), object->thread.tid, &frame, &changed )) return 0;
+    if (!changed)  /* else it has yet to take the ones it was given last time */
+    {
+        wine_nx_kernel_context( frame, &context );
+        object->held_count = horizon_contexts_to_server( object->held_contexts, &context );
+    }
+    object->held = 1;
+    horizon_server_publish_contexts_locked( object, object->held_contexts, object->held_count );
+    return 1;
+}
+
+/* Whether a suspended thread has stopped, which it is made to do if it can be. */
+static int horizon_server_stopped_locked( struct horizon_server_object *object )
+{
+    if (object->frozen || object->held || object->thread_context_valid) return 1;
+    if (!object->thread.started || object->thread.terminated || object->ending) return 0;
+    return horizon_server_hold_locked( object ) || horizon_server_freeze_locked( object );
+}
+
+/* Between two looks at a thread that has not stopped yet. One on its way in or out of
+ * a call, or in an exception, takes microseconds. Keep a reference on it around this. */
+#define HORIZON_STOP_TRIES 16
+
+static void horizon_server_await_stop_locked( struct horizon_server_object *object, unsigned int tries )
+{
+    if (tries >= HORIZON_STOP_TRIES || horizon_server_has_doorbell_locked( object ))
+    {
+        horizon_server_sleep_locked( 10000 );  /* 1 ms, or when the emulator stops it */
+        return;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    svcSleepThread( 20000 );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+}
+
+static void horizon_server_drop_locked( struct horizon_server_object *object )
+{
+    if (!--object->refs) horizon_server_free_object( object );
+}
+
+static void horizon_server_suspend_locked( struct horizon_server_object *object )
+{
+    unsigned int tries = 0;
+
+    horizon_server_stop_request_locked( object, HORIZON_STOP_SUSPEND, 0, 0, NULL );
+    horizon_server_set_suspend_doorbell_locked( object, 1 );
+    object->refs++;
+    while (object->thread.suspend && !object->thread.terminated && !horizon_server_stopped_locked( object ) &&
+           ++tries < HORIZON_STOP_TRIES && !horizon_server_has_doorbell_locked( object ))
+        horizon_server_await_stop_locked( object, tries );
+    horizon_server_drop_locked( object );
+}
+
+/* Lets a thread go on. end: to its end, at its next way into or out of the kernel. */
+static void horizon_server_let_go_locked( struct horizon_server_object *object )
+{
+    horizon_server_set_suspend_doorbell_locked( object, 0 );
+    if (object->held || object->frozen) horizon_server_publish_contexts_locked( object, NULL, 0 );
+    if (object->frozen) svcSetThreadActivity( object->frozen, ThreadActivity_Runnable );
+    object->frozen = 0;
+    if (wine_nx_thread_release && object->thread.teb)
+        wine_nx_thread_release( horizon_server_teb( object ), object->thread.tid,
+                                object->held_changed ? object->held_contexts : NULL );
+    object->held = 0;
+    object->held_changed = 0;
+}
+
+/* TerminateThread. Horizon cannot end a thread from outside, so it ends itself: on its
+ * way into or out of the kernel, or at a fault in the program's code. */
+static int horizon_server_end_locked( struct horizon_server_object *object, int exit_code )
+{
+    if (!horizon_server_stop_request_locked( object, HORIZON_STOP_END, HORIZON_STOP_SUSPEND, exit_code, NULL )) return 0;
+    horizon_thread_set_exit_code( &object->thread, exit_code );
+    __atomic_store_n( &object->ending, 1, __ATOMIC_RELEASE );
+    object->thread.suspend = 0;
+    horizon_server_let_go_locked( object );
+    horizon_server_start_thread_locked( object );
+    NtAlertThreadByThreadId( ULongToHandle( object->thread.tid ) );
+    horizon_server_signal_changed_locked();
+    return 1;
+}
+
+/* Lets every paused thread run, so that it finds out the program is closing. */
+void horizon_server_unpause_threads(void)
+{
+    struct horizon_server_object *object;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    for (object = horizon_server_threads; object; object = object->thread_next)
+    {
+        if (!object->frozen) continue;
+        svcSetThreadActivity( object->frozen, ThreadActivity_Runnable );
+        object->frozen = 0;
+        horizon_server_publish_contexts_locked( object, NULL, 0 );
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
 #endif
 
 /* A client thread and its connection thread take turns, so they share a core:
@@ -12968,7 +13177,10 @@ static int horizon_server_handle_resume_thread( struct horizon_server_connection
         status = horizon_thread_resume( &object->thread, &reply.count );
 #ifndef HORIZON_STANDALONE_SYNTAX
         if (!status && reply.count == 1)
-            horizon_server_set_suspend_doorbell_locked( object, 0 );
+        {
+            horizon_server_stop_request_locked( object, 0, HORIZON_STOP_SUSPEND, 0, NULL );
+            horizon_server_let_go_locked( object );
+        }
 #endif
     }
     if (object) horizon_server_start_thread_locked( object );
@@ -12992,8 +13204,7 @@ static int horizon_server_handle_suspend_thread( struct horizon_server_connectio
     {
         status = horizon_thread_suspend( &object->thread, &reply.count );
 #ifndef HORIZON_STANDALONE_SYNTAX
-        if (!status && object->thread.started && !reply.count)
-            horizon_server_set_suspend_doorbell_locked( object, 1 );
+        if (!status && object->thread.started && !reply.count) horizon_server_suspend_locked( object );
 #endif
     }
     if (!status) horizon_server_signal_changed_locked();
@@ -13048,7 +13259,7 @@ static int horizon_server_handle_get_thread_context( struct horizon_server_conne
     struct horizon_get_thread_context_reply reply;
     struct horizon_server_object *object;
     struct context_data context;
-    unsigned int status, i;
+    unsigned int status, i, tries = 0;
     int found = 0;
 
     memset( &reply, 0, sizeof(reply) );
@@ -13060,10 +13271,10 @@ static int horizon_server_handle_get_thread_context( struct horizon_server_conne
         else if (!object->thread.started) status = HORIZON_STATUS_NOT_SUPPORTED;
         else
         {
-            while (!object->thread_context_valid && object->thread.suspend &&
-                   !object->thread.terminated)
+            object->refs++;
+            while (object->thread.suspend && !object->thread.terminated && !horizon_server_stopped_locked( object ))
             {
-                horizon_server_sleep_locked( HORIZON_SERVER_WAIT_SLICE );
+                horizon_server_await_stop_locked( object, tries++ );
                 horizon_server_quit_check_locked();
             }
             if (object->thread.terminated) status = HORIZON_STATUS_ACCESS_DENIED;
@@ -13077,6 +13288,7 @@ static int horizon_server_handle_get_thread_context( struct horizon_server_conne
                 break;
             }
             if (!found && !status) status = HORIZON_STATUS_NOT_SUPPORTED;
+            horizon_server_drop_locked( object );
         }
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -13094,7 +13306,7 @@ static int horizon_server_handle_set_thread_context( struct horizon_server_conne
     const struct context_data *contexts = (const void *)data;
     struct horizon_set_thread_context_reply reply;
     struct horizon_server_object *object;
-    unsigned int status, count, i, j;
+    unsigned int status, count, i, j, tries = 0;
     int found = 0;
 
     memset( &reply, 0, sizeof(reply) );
@@ -13110,22 +13322,26 @@ static int horizon_server_handle_set_thread_context( struct horizon_server_conne
             else if (!object->thread.started) status = HORIZON_STATUS_NOT_SUPPORTED;
             else
             {
-                while (!object->thread_context_valid && object->thread.suspend &&
-                       !object->thread.terminated)
+                object->refs++;
+                while (object->thread.suspend && !object->thread.terminated && !horizon_server_stopped_locked( object ))
                 {
-                    horizon_server_sleep_locked( HORIZON_SERVER_WAIT_SLICE );
+                    horizon_server_await_stop_locked( object, tries++ );
                     horizon_server_quit_check_locked();
                 }
                 if (object->thread.terminated) status = HORIZON_STATUS_ACCESS_DENIED;
                 else if (!object->thread.suspend) status = HORIZON_STATUS_UNSUCCESSFUL;
+                /* Horizon gives a paused thread's registers but takes none. */
+                else if (object->frozen) status = HORIZON_STATUS_NOT_SUPPORTED;
                 else for (i = 0; i < count; i++)
                     for (j = 0; j < object->thread_context_count; j++)
                         if (contexts[i].machine == object->thread_contexts[j].machine)
                         {
                             horizon_server_merge_context( &object->thread_contexts[j], &contexts[i] );
+                            object->held_changed = object->held;
                             found = 1;
                         }
                 if (!found && !status) status = HORIZON_STATUS_NOT_SUPPORTED;
+                horizon_server_drop_locked( object );
             }
         }
         pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -13172,8 +13388,11 @@ static int horizon_server_handle_terminate_thread( struct horizon_server_connect
         }
         else if (!object->thread.terminated)
         {
-            status = HORIZON_STATUS_NOT_SUPPORTED;
             tid = object->thread.tid;
+#ifndef HORIZON_STANDALONE_SYNTAX
+            if (!horizon_server_end_locked( object, request->exit_code ))
+#endif
+            status = HORIZON_STATUS_NOT_SUPPORTED;
         }
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -17510,14 +17729,19 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
         }
     }
 #endif
-    for (int initial = 1;; initial = 0)
+    for (;;)
     {
         LARGE_INTEGER now;
         long long timeout = 0x7fffffffffffffffLL;
 
+        if (connection->thread && __atomic_load_n( &connection->thread->ending, __ATOMIC_ACQUIRE ))
+        {
+            reply.header.error = HORIZON_STATUS_THREAD_IS_TERMINATING;
+            break;
+        }
 #ifndef HORIZON_STANDALONE_SYNTAX
         if (connection->thread && connection->thread->thread.started &&
-            connection->thread->thread.suspend)
+            connection->thread->thread.suspend && (suspend_context_count || connection->thread->held))
         {
             struct horizon_server_object *thread = connection->thread;
 
@@ -17531,9 +17755,8 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
             {
                 thread->thread_contexts = suspend_reply.contexts;
                 thread->thread_context_count = suspend_context_count;
-                if (suspend_context_count)
-                    memcpy( thread->thread_contexts, suspend_contexts,
-                            suspend_context_count * sizeof(*suspend_contexts) );
+                memcpy( thread->thread_contexts, suspend_contexts,
+                        suspend_context_count * sizeof(*suspend_contexts) );
                 thread->thread_context_valid = 1;
                 horizon_server_signal_changed_locked();
             }
@@ -17558,6 +17781,7 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
                 reply.header.error = HORIZON_STATUS_ACCESS_DENIED;
                 break;
             }
+            continue;
         }
 #endif
 
@@ -17567,11 +17791,12 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
             break;
         }
 
-        if (initial && signals)
+        if (signals)
         {
             const unsigned char *select_data = data;
             const struct horizon_select_signal_and_wait_op *op;
 
+            signals = 0;
             if (data_size >= HORIZON_APC_RESULT_SIZE + request->size) select_data += HORIZON_APC_RESULT_SIZE;
             op = (const void *)select_data;
             reply.header.error = horizon_server_wait_object_locked( op->wait, FALSE );
@@ -18823,6 +19048,9 @@ extern int wine_nx_swap_fault( uint64_t address, uint32_t esr ) __attribute__((w
 static BOOL horizon_swap_fault( unsigned long long address, unsigned int esr );
 #endif
 
+extern __thread struct horizon_stop_state *horizon_stop_self;
+extern void horizon_thread_end_here(void);
+
 void __libnx_exception_handler( ThreadExceptionDump *ctx )
 {
     EXCEPTION_RECORD rec = { 0 };
@@ -18831,6 +19059,18 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
     char buf[512];
 
 #if defined(__aarch64__)
+    /* A thread asked to end does so at a fault in the program's code: the x86 emulator
+     * has freed its state of the thread by then. In the runtime's own code it may hold
+     * a lock, so it goes on, and ends on its way out. */
+    if (horizon_stop_self && (__atomic_load_n( &horizon_stop_self->word, __ATOMIC_ACQUIRE ) & HORIZON_STOP_END) &&
+        wine_nx_in_runtime_code && !wine_nx_in_runtime_code( ctx->pc.x ))
+    {
+        ctx->sp.x = (ctx->sp.x - 0x400) & ~(u64)15;
+        ctx->fp.x = 0;
+        ctx->lr.x = 0;
+        ctx->pc.x = (ULONG_PTR)horizon_thread_end_here;
+        horizon_resume_exception( ctx );
+    }
 #ifdef WINE_NX_SWAP_POC
     if (((const unsigned int *)ctx)[3] == 0xfec0 && horizon_swap_fault( ctx->far.x, ctx->esr ))
         horizon_resume_exception( ctx );

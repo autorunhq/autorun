@@ -42,24 +42,54 @@ void horizon_bind_native_stack(TEB *t) { assert(t == &teb); }
 static ULONG_PTR wine_nx_call_pe_callback(void *func, const void *args, ULONG len, void *t) {
     assert(t == &teb); return ((KERNEL_CALLBACK_PROC)func)((void *)args, len);
 }
+/* The thread is in the program while a callback runs, and back in the call that
+ * made it after: each begin is ended, or NtCallbackReturn's own call is left. */
+struct kernel_frame { int depth; };
+static __thread struct kernel_frame frames[8];
+static __thread const struct kernel_frame *in_kernel;
+static __thread int depth;
+static const struct kernel_frame *begin_program_call(void)
+{
+    const struct kernel_frame *frame = in_kernel;
+    in_kernel = NULL;
+    return frame;
+}
+static void end_program_call(const struct kernel_frame *frame) { assert(!in_kernel); in_kernel = frame; }
+static const struct kernel_frame *call(void) { assert(!in_kernel && depth < 8); return in_kernel = &frames[depth++]; }
+static void done(const struct kernel_frame *frame) { assert(in_kernel == frame); in_kernel = NULL; depth--; }
 '''
 tests = r'''
+/* system calls from the program */
+static NTSTATUS callback(ULONG id, const void *args, ULONG len, void **ret, ULONG *size) {
+    const struct kernel_frame *frame = call();
+    NTSTATUS status = KeUserModeCallback(id, args, len, ret, size);
+    done(frame);
+    return status;
+}
+static NTSTATUS callback_return(void *ret, ULONG len, NTSTATUS status) {
+    const struct kernel_frame *frame = call();
+    depth--;  /* it does not come back */
+    status = NtCallbackReturn(ret, len, status);
+    depth++;
+    done(frame);
+    return status;
+}
 static NTSTATUS mutate(void *args, ULONG len) {
     assert(len == 64);
     memset(args, 0x65, len);
-    return NtCallbackReturn(args, len, 0);
+    return callback_return(args, len, 0);
 }
 static NTSTATUS stack_result(void *args, ULONG len) {
     unsigned char result[256];
     (void)args; (void)len;
     memset(result, 0x7b, sizeof(result));
-    return NtCallbackReturn(result, sizeof(result), 0);
+    return callback_return(result, sizeof(result), 0);
 }
 static NTSTATUS nested(void *args, ULONG len) {
     void *result; ULONG size;
-    assert(!KeUserModeCallback(1, NULL, 0, &result, &size));
+    assert(!callback(1, NULL, 0, &result, &size));
     assert(size == 256 && ((unsigned char *)result)[255] == 0x7b);
-    return NtCallbackReturn(args, len, 0);
+    return callback_return(args, len, 0);
 }
 static NTSTATUS normal(void *args, ULONG len) { (void)args; (void)len; return 42; }
 static void churn_stack(void) {
@@ -72,22 +102,22 @@ static void *test_thread(void *unused) {
         unsigned char *original = malloc(64);
         void *result; ULONG size;
         memset(original, 0x12, 64);
-        assert(!KeUserModeCallback(0, original, 64, &result, &size));
+        assert(!callback(0, original, 64, &result, &size));
         assert(result != original && size == 64);
         for (int i = 0; i < 64; ++i) assert(original[i] == 0x12);
         free(original); churn_stack();
         for (int i = 0; i < 64; ++i) assert(((unsigned char *)result)[i] == 0x65);
-        assert(!KeUserModeCallback(1, NULL, 0, &result, &size));
+        assert(!callback(1, NULL, 0, &result, &size));
         churn_stack();
         assert(size == 256);
         for (int i = 0; i < 256; ++i) assert(((unsigned char *)result)[i] == 0x7b);
         unsigned value = 0x12345678;
-        assert(!KeUserModeCallback(2, &value, sizeof(value), &result, &size));
+        assert(!callback(2, &value, sizeof(value), &result, &size));
         assert(size == sizeof(value) && *(unsigned *)result == value);
-        assert(KeUserModeCallback(3, NULL, 0, &result, &size) == 42);
+        assert(callback(3, NULL, 0, &result, &size) == 42);
         assert(!result && !size);
     }
-    assert(NtCallbackReturn(NULL, 0, 0) == STATUS_NO_CALLBACK_ACTIVE);
+    assert(callback_return(NULL, 0, 0) == STATUS_NO_CALLBACK_ACTIVE);
     return NULL; /* pthread key destructor frees retained callback buffers */
 }
 int main(void) {

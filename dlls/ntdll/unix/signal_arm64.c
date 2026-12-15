@@ -43,19 +43,176 @@
 #include "unix_private.h"
 #include "horizon_wow64.h"
 #include "horizon_private.h"
+#include "horizon_threads.h"
 
 void set_process_instrumentation_callback( void *callback )
 {
     (void)callback;
 }
 
+/* A thread that makes a system call, or a call into a Unix library, is in the
+ * kernel until it goes back to the program, as on Windows: SuspendThread holds
+ * it there (horizon_threads.h) and GetThreadContext gives the registers it made
+ * the call with. Both dispatchers below keep those in a frame laid out so. */
+#define KERNEL_FRAME_SIZE 416
+
+struct kernel_frame
+{
+    ULONG64 fp, lr;         /* 000 the caller's */
+    ULONG64 x19[4];         /* 010 */
+    ULONG64 x18;            /* 030 */
+    ULONG64 unused[5];      /* 038 */
+    ULONG64 v8[8][2];       /* 060 */
+    ULONG64 v6[2][2];       /* 0e0 */
+    ULONG64 x23[6];         /* 100 */
+    ULONG64 pc, align;      /* 130 where the call returns to */
+    ULONG64 x0[9];          /* 140 */
+    ULONG64 fpcr, fpsr;     /* 188 */
+    ULONG64 end;            /* 198 */
+};
+
+C_ASSERT( sizeof(struct kernel_frame) == KERNEL_FRAME_SIZE );
+C_ASSERT( offsetof( struct kernel_frame, v8 ) == 0x60 );
+C_ASSERT( offsetof( struct kernel_frame, x23 ) == 0x100 );
+C_ASSERT( offsetof( struct kernel_frame, pc ) == 0x130 );
+C_ASSERT( offsetof( struct kernel_frame, x0 ) == 0x140 );
+C_ASSERT( offsetof( struct kernel_frame, fpcr ) == 0x188 );
+
+extern __thread struct horizon_stop_state *horizon_stop_self;
+extern int horizon_futex_wait( const int *addr, int value, long long timeout_ns );
+extern void horizon_contexts_from_server( CONTEXT *context, const void *server_contexts );
+
+void wine_nx_kernel_context( const void *ptr, CONTEXT *context )
+{
+    const struct kernel_frame *frame = ptr;
+
+    memset( context, 0, sizeof(*context) );
+    context->ContextFlags = CONTEXT_ARM64_FULL | CONTEXT_ARM64_X18;
+    memcpy( context->X, frame->x0, sizeof(frame->x0) );
+    memcpy( context->X + 19, frame->x19, sizeof(frame->x19) );
+    memcpy( context->X + 23, frame->x23, sizeof(frame->x23) );
+    memcpy( context->V + 6, frame->v6, sizeof(frame->v6) );
+    memcpy( context->V + 8, frame->v8, sizeof(frame->v8) );
+    context->X18  = frame->x18;
+    context->Fp   = frame->fp;
+    context->Lr   = frame->lr;
+    context->Sp   = (ULONG_PTR)(frame + 1);
+    context->Pc   = frame->pc;
+    context->Fpcr = frame->fpcr;
+    context->Fpsr = frame->fpsr;
+}
+
+/* A call the x86 emulator makes for itself is not one of the program's: only the
+ * emulator knows the program's registers then, and stops at its doorbell. */
+static BOOL is_program_call( const struct kernel_frame *frame )
+{
+    const CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+    ULONG_PTR sp = (ULONG_PTR)(frame + 1);
+
+    if (horizon_suspend_pending) return FALSE;
+    if (!area) return TRUE;
+    if (area->InSimulation || area->InSyscallCallback) return FALSE;
+    return sp < area->EmulatorStackLimit || sp > area->EmulatorStackBase;
+}
+
+/* A thread asked to end does it here, where it holds no lock. */
+void horizon_thread_end_point(void)
+{
+    struct horizon_stop_state *stop = horizon_stop_self;
+
+    if (stop && (__atomic_load_n( &stop->word, __ATOMIC_ACQUIRE ) & HORIZON_STOP_END))
+        NtTerminateThread( GetCurrentThread(), stop->exit_code );
+}
+
+/* Where the exception handler sends a thread asked to end. */
+void horizon_thread_end_here(void)
+{
+    for (;;) horizon_thread_end_point();
+}
+
+static void __attribute__((noinline)) continue_changed( const void *changed )
+{
+    CONTEXT context;
+
+    horizon_contexts_from_server( &context, changed );
+    signal_set_full_context( &context );
+}
+
+/* Goes back to the program, or waits here while the thread is suspended. Does not
+ * return if the thread was given other registers meanwhile. */
+static void leave_kernel( struct horizon_stop_state *stop )
+{
+    const void *changed = horizon_stop_leave( stop, horizon_futex_wait );
+
+    if (changed) continue_changed( changed );
+}
+
+static void enter_kernel( struct horizon_stop_state *stop, const struct kernel_frame *frame )
+{
+    if (horizon_stop_enter( stop, frame, horizon_futex_wait )) leave_kernel( stop );
+}
+
+/* Around a call from PE code. What it was in is for end_kernel_call: usually nothing. */
+static const struct kernel_frame *begin_kernel_call( const struct kernel_frame *frame )
+{
+    struct horizon_stop_state *stop = horizon_stop_self;
+    const struct kernel_frame *outer;
+
+    if (!stop || !is_program_call( frame )) return NULL;
+    outer = stop->frame;
+    enter_kernel( stop, frame );
+    return outer;
+}
+
+static void end_kernel_call( const struct kernel_frame *frame, const struct kernel_frame *outer )
+{
+    struct horizon_stop_state *stop = horizon_stop_self;
+
+    if (!stop || stop->frame != frame) return;
+    leave_kernel( stop );
+    if (outer) enter_kernel( stop, outer );
+}
+
+/* Around a call into PE code from the kernel: a window procedure or an APC. */
+static const struct kernel_frame *begin_program_call(void)
+{
+    struct horizon_stop_state *stop = horizon_stop_self;
+    const struct kernel_frame *frame = stop ? stop->frame : NULL;
+
+    if (frame) leave_kernel( stop );
+    return frame;
+}
+
+static void end_program_call( const struct kernel_frame *frame )
+{
+    if (frame) enter_kernel( horizon_stop_self, frame );
+}
+
 NTSTATUS signal_set_full_context( CONTEXT *context )
 {
     extern void horizon_continue_context( const CONTEXT *context );
+    struct horizon_stop_state *stop = horizon_stop_self;
+    const void *changed;
     CONTEXT resume;
 
     if (!context || (context->ContextFlags & CONTEXT_ARM64_FULL) != CONTEXT_ARM64_FULL)
         return STATUS_INVALID_PARAMETER;
+    if (stop && stop->frame)
+    {
+        if ((changed = horizon_stop_leave( stop, horizon_futex_wait )))
+        {
+            horizon_contexts_from_server( &resume, changed );
+            context = &resume;
+        }
+    }
+    else if (stop && !horizon_suspend_pending &&
+             (__atomic_load_n( &stop->word, __ATOMIC_ACQUIRE ) & HORIZON_STOP_SUSPEND))
+    {
+        resume = *context;
+        wait_suspend( &resume );
+        context = &resume;
+    }
+    horizon_thread_end_point();
     if (is_arm64ec())
     {
         void *start, *end;
@@ -106,9 +263,30 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
 {
     BOOL self;
     NTSTATUS status = set_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_ARM64 );
+    DWORD flags = context->ContextFlags;
+    CONTEXT full;
 
     if (status || !self) return status;
-    return STATUS_NOT_SUPPORTED;
+    if (!horizon_stop_self || !horizon_stop_self->frame) return STATUS_NOT_SUPPORTED;
+    wine_nx_kernel_context( horizon_stop_self->frame, &full );
+    if ((flags & CONTEXT_ARM64_CONTROL) == CONTEXT_ARM64_CONTROL)
+    {
+        full.Fp = context->Fp;
+        full.Lr = context->Lr;
+        full.Sp = context->Sp;
+        full.Pc = context->Pc;
+        full.Cpsr = context->Cpsr;
+    }
+    if ((flags & CONTEXT_ARM64_INTEGER) == CONTEXT_ARM64_INTEGER)
+        memcpy( full.X, context->X, 29 * sizeof(full.X[0]) );
+    if ((flags & CONTEXT_ARM64_FLOATING_POINT) == CONTEXT_ARM64_FLOATING_POINT)
+    {
+        memcpy( full.V, context->V, sizeof(full.V) );
+        full.Fpcr = context->Fpcr;
+        full.Fpsr = context->Fpsr;
+    }
+    if ((flags & CONTEXT_ARM64_X18) == CONTEXT_ARM64_X18) full.X18 = context->X18;
+    return signal_set_full_context( &full );
 }
 
 NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
@@ -118,6 +296,14 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
 
     status = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_ARM64 );
     if (status || !self) return status;
+    if (horizon_stop_self && horizon_stop_self->frame)
+    {
+        DWORD flags = context->ContextFlags;
+
+        wine_nx_kernel_context( horizon_stop_self->frame, context );
+        context->ContextFlags = flags;
+        return STATUS_SUCCESS;
+    }
     return horizon_capture_context( context ) ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
 }
 
@@ -135,29 +321,61 @@ static NTSTATUS check_current_thread_context_access( HANDLE handle, ACCESS_MASK 
     return (info.GrantedAccess & access) == access ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 
+static NTSTATUS wow64_context_thread( HANDLE handle, ACCESS_MASK access, struct thread_data **data )
+{
+    NTSTATUS status = check_current_thread_context_access( handle, access );
+    TEB *teb = NULL;
+
+    *data = get_thread_data();
+    if (status != STATUS_NOT_IMPLEMENTED) return status;
+    SERVER_START_REQ( get_thread_info )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        req->access = access;
+        if (!(status = wine_server_call( req ))) teb = wine_server_get_ptr( reply->teb );
+    }
+    SERVER_END_REQ;
+    if (status) return status;
+    if (!teb || !(*data = ((struct teb_data *)&teb->GdiTebBatch)->thread)) return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+static void wow64_wait_stopped( HANDLE handle, struct thread_data *data )
+{
+    CONTEXT context;
+    BOOL self;
+
+    if (data == get_thread_data()) return;
+    memset( &context, 0, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_CONTROL;
+    get_thread_context( handle, &context, &self, IMAGE_FILE_MACHINE_ARM64 );
+}
+
 NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
 {
-    WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
+    struct thread_data *data;
+    WOW64_CPURESERVED *cpu;
     NTSTATUS status;
 
     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
-    if ((status = check_current_thread_context_access( handle, THREAD_SET_CONTEXT ))) return status;
-    if (!cpu) return STATUS_INVALID_PARAMETER;
-    return horizon_transfer_i386_context( cpu,
-                                          get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ),
+    if ((status = wow64_context_thread( handle, THREAD_SET_CONTEXT, &data ))) return status;
+    wow64_wait_stopped( handle, data );
+    if (!(cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED])) return STATUS_INVALID_PARAMETER;
+    return horizon_transfer_i386_context( cpu, get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ),
                                           (I386_CONTEXT *)ctx, TRUE );
 }
 
 NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
 {
-    WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
+    struct thread_data *data;
+    WOW64_CPURESERVED *cpu;
     NTSTATUS status;
 
     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
-    if ((status = check_current_thread_context_access( handle, THREAD_GET_CONTEXT ))) return status;
-    if (!cpu) return STATUS_INVALID_PARAMETER;
-    return horizon_transfer_i386_context( cpu,
-                                          get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ), ctx, FALSE );
+    if ((status = wow64_context_thread( handle, THREAD_GET_CONTEXT, &data ))) return status;
+    wow64_wait_stopped( handle, data );
+    if (!(cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED])) return STATUS_INVALID_PARAMETER;
+    return horizon_transfer_i386_context( cpu, get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ), ctx, FALSE );
 }
 
 extern void wine_nx_call_pe_apc( PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3,
@@ -184,12 +402,15 @@ __ASM_GLOBAL_FUNC( wine_nx_call_pe_apc,
 NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2,
                                    ULONG_PTR arg3, PNTAPCFUNC func, NTSTATUS status )
 {
+    const struct kernel_frame *frame;
     CONTEXT here;
 
     if (flags) FIXME( "flags %#x are not supported.\n", flags );
+    frame = begin_program_call();
     if (!horizon_capture_context( &here ))
         wine_nx_call_pe_apc( func, arg1, arg2, arg3, &here, NtCurrentTeb() );
     if (context) return signal_set_full_context( context );
+    end_program_call( frame );
     return status;
 }
 
@@ -334,6 +555,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     PEB *peb = teb ? teb->Peb : NULL;
     KERNEL_CALLBACK_PROC *table;
     struct switch_callback_frame *frame;
+    const struct kernel_frame *call;
 
     if (ret_ptr) *ret_ptr = NULL;
     if (ret_len) *ret_len = 0;
@@ -363,6 +585,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     frame->ret_len = 0;
     frame->status = STATUS_SUCCESS;
     switch_cb_top = frame;
+    call = begin_program_call();
 
     if (!setjmp( frame->jmp ))
     {
@@ -371,6 +594,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     }
     /* else: NtCallbackReturn longjmp'd here with frame.{ret_ptr,ret_len,status} set */
 
+    end_program_call( call );
     switch_cb_top = frame->prev;
     free( frame->args );
     frame->args = NULL;
@@ -394,6 +618,7 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status 
         {
             frame->ret_len = 0;
             frame->status = ret_ptr ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
+            begin_program_call();  /* this call's frame goes with the callback's */
             longjmp( frame->jmp, 1 );
         }
         frame->ret_ptr = copy;
@@ -401,6 +626,7 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status 
     }
     frame->ret_len = ret_len;
     frame->status  = status;
+    begin_program_call();  /* this call's frame goes with the callback's */
     longjmp( frame->jmp, 1 );
 }
 
@@ -548,6 +774,8 @@ unsigned int wine_nx_syscall_counts[0x2000];
 static __thread unsigned int wine_nx_syscall_sample;
 void *wine_nx_arm64ec_dispatch_ret;
 
+extern __thread const struct futex_exit *horizon_futex_exit;  /* sync.c */
+
 ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
                               ULONG_PTR x0, ULONG_PTR x1,
                               ULONG_PTR x2, ULONG_PTR x3,
@@ -557,6 +785,8 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
 {
     unsigned int table_idx = (syscall_id >> 12) & 3;
     unsigned int func_idx  = syscall_id & 0xfff;
+    const struct kernel_frame *frame = (const struct kernel_frame *)stack_args - 1;
+    const struct kernel_frame *outer = begin_kernel_call( frame );
 #ifdef __SWITCH__
     /* + and - ask for the launcher back. A thread cannot be ended from outside
      * on Horizon, so each ends itself here, where every one of them passes. */
@@ -566,6 +796,7 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
 
         if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
     }
+    horizon_thread_end_point();
 #endif
     SYSTEM_SERVICE_TABLE *table = &KeServiceDescriptorTable[table_idx];
     ULONG_PTR *handler;
@@ -574,12 +805,11 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     BOOL trace_syscall = &wine_nx_runtime_verbose && wine_nx_runtime_verbose &&
                          !(table_idx == 1 && func_idx == 1051); /* NtUserGetMessage idle polling */
 
-    if (func_idx >= table->ServiceLimit)
+    if (func_idx >= table->ServiceLimit || !(handler = (ULONG_PTR *)table->ServiceTable[func_idx]))
+    {
+        end_kernel_call( frame, outer );
         return STATUS_INVALID_SYSTEM_SERVICE;
-
-    handler = (ULONG_PTR *)table->ServiceTable[func_idx];
-    if (!handler)
-        return STATUS_INVALID_SYSTEM_SERVICE;
+    }
     /* winebox64 reads each x86 syscall's stack arguments through this. */
     if ((void *)handler == (void *)NtReadVirtualMemory) trace_syscall = FALSE;
     else if (!(++wine_nx_syscall_sample & 63))
@@ -646,6 +876,9 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
         wine_nx_runtime_trace( buf );
     }
 
+    end_kernel_call( frame, outer );
+    horizon_thread_end_point();
+    horizon_futex_exit = NULL;
     return result;
 }
 
@@ -671,7 +904,19 @@ __asm__(
     ".type __wine_syscall_dispatcher, %function\n"
     "__wine_syscall_dispatcher:\n"
     "    /* save callee-saved regs + LR + x18 (PE TEB register) */\n"
-    "    stp x29, x30, [sp, #-256]!\n"
+    "    stp x29, x30, [sp, #-416]!\n"
+    "    str x30, [sp, #304]\n"
+    "    stp x0, x1, [sp, #320]\n"
+    "    stp x2, x3, [sp, #336]\n"
+    "    stp x4, x5, [sp, #352]\n"
+    "    stp x6, x7, [sp, #368]\n"
+    "    str x8, [sp, #384]\n"
+    "    mrs x16, fpcr\n"
+    "    mrs x17, fpsr\n"
+    "    stp x16, x17, [sp, #392]\n"
+    "    stp x23, x24, [sp, #256]\n"
+    "    stp x25, x26, [sp, #272]\n"
+    "    stp x27, x28, [sp, #288]\n"
     /* x30 at entry = address of `ret` in PE syscall stub (set by `blr x16`).
      * Stub saved the real PE caller's LR into x9 before the blr.
      * Overwrite the saved x30 slot with x9 so our final `ret` jumps directly
@@ -692,7 +937,7 @@ __asm__(
     "    mov w19, w8\n"          /* syscall_id */
     "    mov x20, x0\n"         /* save original x0 */
     "    mov x21, x7\n"         /* save original x7 */
-    "    add x22, x29, #256\n"  /* caller's SP (where stack args live) */
+    "    add x22, x29, #416\n"  /* caller's SP (where stack args live) */
 
     "    /* set up call to wine_nx_do_syscall(stack_args, x0..x7, syscall_id) */\n"
     "    /* arg 0 (x0): stack_args = caller SP */\n"
@@ -730,7 +975,7 @@ __asm__(
     "    ldp q12, q13, [x29, #160]\n"
     "    ldp q14, q15, [x29, #192]\n"
     "    ldp q6, q7, [x29, #224]\n"
-    "    ldp x29, x30, [sp], #256\n"
+    "    ldp x29, x30, [sp], #416\n"
     "    lsr x16, x30, #39\n"
     "    cbnz x16, 1f\n"
     "    ldr x16, [x18, #0x60]\n"
@@ -768,11 +1013,18 @@ void __wine_syscall_dispatcher_return(void)
  */
 typedef NTSTATUS (*unixlib_entry_t)( void *args );
 
-NTSTATUS __wine_unix_call_dispatcher_impl( unixlib_handle_t handle, unsigned int index, void *args )
+NTSTATUS __wine_unix_call_dispatcher_impl( unixlib_handle_t handle, unsigned int index, void *args,
+                                           const struct kernel_frame *frame )
 {
     const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
+    const struct kernel_frame *outer;
+    NTSTATUS status;
+
     if (!table) return STATUS_INVALID_PARAMETER;
-    return table[index]( args );
+    outer = begin_kernel_call( frame );
+    status = table[index]( args );
+    end_kernel_call( frame, outer );
+    return status;
 }
 
 __asm__(
@@ -783,27 +1035,41 @@ __asm__(
     "__wine_unix_call_dispatcher:\n"
     "wine_nx_pe_unix_call_dispatcher:\n"
     "    /* x0=handle, x1=index, x2=args — save x18 (PE TEB) then forward */\n"
-    "    stp x29, x30, [sp, #-208]!\n"
+    "    stp x29, x30, [sp, #-416]!\n"
     "    mov x29, sp\n"
-    "    str x18, [sp, #16]\n"
-    "    str x19, [sp, #24]\n"
-    "    stp q8, q9, [sp, #48]\n"
-    "    stp q10, q11, [sp, #80]\n"
-    "    stp q12, q13, [sp, #112]\n"
-    "    stp q14, q15, [sp, #144]\n"
-    "    stp q6, q7, [sp, #176]\n"
+    "    stp x19, x20, [sp, #16]\n"
+    "    stp x21, x22, [sp, #32]\n"
+    "    str x18, [sp, #48]\n"
+    "    stp q8, q9, [sp, #96]\n"
+    "    stp q10, q11, [sp, #128]\n"
+    "    stp q12, q13, [sp, #160]\n"
+    "    stp q14, q15, [sp, #192]\n"
+    "    stp q6, q7, [sp, #224]\n"
+    "    stp x23, x24, [sp, #256]\n"
+    "    stp x25, x26, [sp, #272]\n"
+    "    stp x27, x28, [sp, #288]\n"
+    "    str x30, [sp, #304]\n"
+    "    stp x0, x1, [sp, #320]\n"
+    "    stp x2, x3, [sp, #336]\n"
+    "    stp x4, x5, [sp, #352]\n"
+    "    stp x6, x7, [sp, #368]\n"
+    "    str x8, [sp, #384]\n"
+    "    mrs x16, fpcr\n"
+    "    mrs x17, fpsr\n"
+    "    stp x16, x17, [sp, #392]\n"
+    "    mov x3, sp\n"
     "    bl __wine_unix_call_dispatcher_impl\n"
     "    mov x19, x0\n"
     "    bl wine_nx_current_teb\n"
     "    mov x18, x0\n"
     "    mov x0, x19\n"
-    "    ldr x19, [sp, #24]\n"
-    "    ldp q8, q9, [sp, #48]\n"
-    "    ldp q10, q11, [sp, #80]\n"
-    "    ldp q12, q13, [sp, #112]\n"
-    "    ldp q14, q15, [sp, #144]\n"
-    "    ldp q6, q7, [sp, #176]\n"
-    "    ldp x29, x30, [sp], #208\n"
+    "    ldr x19, [sp, #16]\n"
+    "    ldp q8, q9, [sp, #96]\n"
+    "    ldp q10, q11, [sp, #128]\n"
+    "    ldp q12, q13, [sp, #160]\n"
+    "    ldp q14, q15, [sp, #192]\n"
+    "    ldp q6, q7, [sp, #224]\n"
+    "    ldp x29, x30, [sp], #416\n"
     "    ret\n"
     ".size __wine_unix_call_dispatcher, . - __wine_unix_call_dispatcher\n"
     ".size wine_nx_pe_unix_call_dispatcher, . - wine_nx_pe_unix_call_dispatcher\n"

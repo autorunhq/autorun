@@ -2468,6 +2468,18 @@ NTSTATUS WINAPI NtYieldExecution(void)
  * a few sessions: a sleeping thread could wait there forever (OpenTTD's game
  * loop never woke from its first Sleep). NtDelayExecution sleeps the thread. */
 extern void svcSleepThread( int64_t nano );
+extern __thread struct horizon_stop_state *horizon_stop_self;
+extern void horizon_thread_end_point(void);
+
+/* Sleeps, or returns early when something is asked of the thread (horizon_threads.h). */
+static void stop_sleep( LONGLONG ns )
+{
+    struct horizon_stop_state *stop = horizon_stop_self;
+
+    if (stop) horizon_futex_wait( &stop->word, __atomic_load_n( &stop->word, __ATOMIC_ACQUIRE ), ns );
+    else svcSleepThread( ns );
+    horizon_thread_end_point();
+}
 #endif
 
 /******************************************************************
@@ -2508,7 +2520,7 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
 #ifdef __SWITCH__
-        for (;;) svcSleepThread( 1000000000LL );
+        for (;;) stop_sleep( 1000000000LL );
 #else
         for (;;) select( 0, NULL, NULL, NULL, NULL );
 #endif
@@ -2539,7 +2551,7 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
             if (diff <= 0) break;
 #ifdef __SWITCH__
             /* diff is in microseconds; wake at least hourly to recheck. */
-            svcSleepThread( (diff < 3600000000LL ? diff : 3600000000LL) * 1000 );
+            stop_sleep( (diff < 3600000000LL ? diff : 3600000000LL) * 1000 );
 #else
             tv.tv_sec  = diff / 1000000;
             tv.tv_usec = diff % 1000000;
@@ -3625,6 +3637,76 @@ NTSTATUS WINAPI NtAlertMultipleThreadByThreadId( HANDLE *tids, ULONG count, void
 }
 
 
+#ifdef __SWITCH__
+/* What RtlWaitOnAddress passes as the address: where the wait's entry and the lock
+ * of its queue are, the same for 32-bit and 64-bit code (dlls/ntdll/sync.c). The
+ * entry is on the thread's stack, in the process's table of address waits, which
+ * critical sections, SRW locks and condition variables go through too. */
+#define FUTEX_EXIT_MAGIC 0x46555458
+
+struct futex_exit
+{
+    ULONG magic;
+    ULONG pointer_size;
+    ULONG64 entry;  /* struct futex_entry: a list entry, the address waited on, the thread's id */
+    ULONG64 lock;
+};
+
+/* The wait this thread is in, until it is back in the program (wine_nx_do_syscall). */
+__thread const struct futex_exit *horizon_futex_exit;
+
+static const struct futex_exit *get_futex_exit( const void *address )
+{
+    const struct futex_exit *wait = address;
+
+    if (!wait || !virtual_check_buffer_for_read( wait, sizeof(*wait) )) return NULL;
+    if (wait->magic != FUTEX_EXIT_MAGIC) return NULL;
+    if (wait->pointer_size != sizeof(ULONG) && wait->pointer_size != sizeof(ULONG64)) return NULL;
+    return wait;
+}
+
+static ULONG64 futex_exit_load( ULONG64 address, ULONG size )
+{
+    if (size == sizeof(ULONG)) return *(volatile ULONG *)(ULONG_PTR)address;
+    return *(volatile ULONG64 *)(ULONG_PTR)address;
+}
+
+static void futex_exit_store( ULONG64 address, ULONG size, ULONG64 value )
+{
+    if (size == sizeof(ULONG)) *(volatile ULONG *)(ULONG_PTR)address = value;
+    else *(volatile ULONG64 *)(ULONG_PTR)address = value;
+}
+
+/* A thread ended while it waited on an address never runs ntdll again to take its
+ * entry out, so it is done here, before its stack goes. It does not hold the lock. */
+void horizon_futex_exit_remove(void)
+{
+    const struct futex_exit *wait = horizon_futex_exit;
+    ULONG64 next, prev;
+    LONG *lock, unlocked = 0;
+    ULONG size;
+
+    if (!wait) return;
+    horizon_futex_exit = NULL;
+    lock = (LONG *)(ULONG_PTR)wait->lock;
+    size = wait->pointer_size;
+    while (!__atomic_compare_exchange_n( lock, &unlocked, -1, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+    {
+        unlocked = 0;
+        NtYieldExecution();
+    }
+    if (futex_exit_load( wait->entry + 2 * size, size ))  /* nobody has woken it */
+    {
+        next = futex_exit_load( wait->entry, size );
+        prev = futex_exit_load( wait->entry + size, size );
+        futex_exit_store( next + size, size, prev );
+        futex_exit_store( prev, size, next );
+    }
+    __atomic_store_n( lock, 0, __ATOMIC_SEQ_CST );
+}
+#endif
+
+
 /***********************************************************************
  *             NtAlertThreadByThreadId (NTDLL.@)
  */
@@ -3703,6 +3785,9 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         LONG *futex = &entry->futex;
         ULONGLONG end;
         int ret;
+#ifdef __SWITCH__
+        horizon_futex_exit = get_futex_exit( address );
+#endif
 
         if (timeout)
         {

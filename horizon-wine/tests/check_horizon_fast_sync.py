@@ -52,7 +52,7 @@ fixture = r'''
 typedef struct { long long QuadPart; } LARGE_INTEGER;
 struct horizon_user_apc { unsigned size; unsigned char call[64]; };
 struct horizon_server_object {
-    int type, manual_reset, signaled;
+    int type, manual_reset, signaled, ending;
     unsigned refs, count, max;
     struct horizon_mutex_state mutex;
     struct horizon_thread_state thread;
@@ -76,6 +76,7 @@ struct horizon_server_connection {
     struct horizon_server_object *thread;
     void *direct_reply, *direct_data;
     size_t direct_size;
+    struct horizon_pipe *request_pipe;
 };
 static struct horizon_server_object objects[8], threads[2];
 static struct horizon_server_handle_entry handles[8];
@@ -110,6 +111,15 @@ static unsigned condvarWaitTimeout(pthread_cond_t *cond, pthread_mutex_t *mutex,
     assert(!ret || ret == ETIMEDOUT);
     return ret ? 0xea01 : 0;
 }
+/* check_file_fd_cache.py runs this one. */
+static int horizon_server_handle_get_handle_fd(struct horizon_server_connection *c, const unsigned char *m) {
+    (void)c; (void)m; assert(0); return -1;
+}
+struct horizon_pipe;
+static const struct horizon_pipe *horizon_fd_client_owner(void) { return NULL; }
+/* None of this runs on one of the pool's workers (check_server_pool.py). */
+static int horizon_server_pool_worker;
+static int horizon_server_pool_blocking_locked(void) { assert(0); return 0; }
 static void horizon_server_signal_changed_locked(void);
 static void horizon_sync_notify_object_locked(struct horizon_server_object *o, int satisfy);
 static void horizon_server_free_object(struct horizon_server_object *o) { (void)o; assert(0); }
@@ -649,7 +659,7 @@ static struct thread_data thread_data = { .tid = 42 };
 #define NtCurrentTeb() get_thread_data()
 #define HandleToULong(value) (value)
 enum { REQ_select, REQ_event_op, REQ_query_event, REQ_release_mutex, REQ_query_mutex,
-       REQ_release_semaphore, REQ_query_semaphore, REQ_other };
+       REQ_release_semaphore, REQ_query_semaphore, REQ_get_handle_fd, REQ_other };
 union apc_result { uint64_t words[8]; };
 struct request_header { unsigned req, request_size; };
 struct __server_request_info {
