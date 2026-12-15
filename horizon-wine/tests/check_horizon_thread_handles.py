@@ -100,6 +100,7 @@ helpers = '\n'.join(block(source, name) for name in (
     'static unsigned int horizon_server_find_typed_object_locked(',
     'static struct horizon_server_object *horizon_server_get_thread_locked(',
     'static unsigned int horizon_process_map_access(',
+    'static unsigned int horizon_server_check_process_handle_locked(',
     'unsigned int horizon_query_process_affinity(',
     'static unsigned int horizon_server_duplicate_object_handle(',
     'static struct horizon_server_object *horizon_server_find_handle_object_locked(',
@@ -119,7 +120,7 @@ unsigned int CDECL wine_server_call(void *ptr) {
     int status;
     switch (req->u.req.request_header.req) {
 '''
-for name in ('DUP_HANDLE', 'COMPARE_OBJECTS', 'GET_OBJECT_INFO', 'OPEN_THREAD', 'GET_NEXT_THREAD'):
+for name in ('DUP_HANDLE', 'COMPARE_OBJECTS', 'GET_OBJECT_INFO', 'OPEN_THREAD', 'GET_NEXT_THREAD', 'GET_THREAD_INFO'):
     dispatch += re.search(r'        case HORIZON_REQ_' + name + r':\n.*?            break;', source, re.S)[0]
 dispatch += r'''
     default: assert(0); return STATUS_NOT_IMPLEMENTED;
@@ -158,15 +159,19 @@ NTSTATUS WINAPI NtQueryInformationProcess(HANDLE handle, PROCESSINFOCLASS class,
 #undef __SWITCH__
 '''
 signal = (root / 'dlls/ntdll/unix/signal_arm64.c').read_text()
-contexts = signal[signal.index('static NTSTATUS check_current_thread_context_access('):signal.index('/* Windows leaves the wait')]
+contexts = signal[signal.index('static NTSTATUS check_current_thread_context_access('):signal.index('extern void wine_nx_call_pe_apc(')]
 context_fixture = r'''
 static TEB teb;
 #define NtCurrentTeb() (&teb)
 static WOW64_CPURESERVED cpu = {0, IMAGE_FILE_MACHINE_I386};
 static I386_CONTEXT saved;
-struct thread_data {};
-static struct thread_data thread_data;
+struct thread_data { TEB *teb; };
+static struct thread_data thread_data = {&teb};
+struct teb_data { struct thread_data *thread; };
 static struct thread_data *get_thread_data(void) { return &thread_data; }
+static NTSTATUS get_thread_context(HANDLE handle, void *context, BOOL *self, USHORT machine) {
+    (void)handle; (void)context; (void)self; (void)machine; assert(0); return 0;
+}
 static void *get_cpu_area(struct thread_data *data, USHORT machine) {
     assert(data == &thread_data && machine == IMAGE_FILE_MACHINE_I386); return &saved;
 }
@@ -463,7 +468,7 @@ int main(void) {
     entry = horizon_server_create_handle_for_object_locked(&other);
     entry->access = THREAD_ALL_ACCESS;
     assert(NtCompareObjects(wine_server_ptr_handle(entry->handle), alias) == STATUS_NOT_SAME_OBJECT);
-    assert(get_thread_wow64_context(wine_server_ptr_handle(entry->handle), &ctx, sizeof(ctx)) == STATUS_NOT_IMPLEMENTED);
+    assert(get_thread_wow64_context(wine_server_ptr_handle(entry->handle), &ctx, sizeof(ctx)) == STATUS_INVALID_PARAMETER);  /* it has no TEB */
     assert(NtQueryObject((HANDLE)0xdead, ObjectBasicInformation, &info, sizeof(info), &size) == STATUS_INVALID_HANDLE && !size);
     assert(NtQueryObject(alias, ObjectBasicInformation, &info, sizeof(info) - 1, &size) == STATUS_INFO_LENGTH_MISMATCH && !size);
     assert(NtCompareObjects((HANDLE)0xdead, (HANDLE)0xdead) == STATUS_INVALID_HANDLE);

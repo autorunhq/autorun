@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 horizon_wine = Path(__file__).resolve().parents[1]
-source = Path(os.environ.get('WINE_NX_FEX_DIR', horizon_wine / 'toolchains/fex-2609'))
+source = Path(os.environ.get('WINE_NX_FEX_DIR', horizon_wine / 'toolchains/fex-2612.1'))
 
 
 def structure(path, name):

@@ -103,15 +103,20 @@ void wine_nx_kernel_context( const void *ptr, CONTEXT *context )
 }
 
 /* A call the x86 emulator makes for itself is not one of the program's: only the
- * emulator knows the program's registers then, and stops at its doorbell. */
-static BOOL is_program_call( const struct kernel_frame *frame )
+ * emulator knows the program's registers then, and stops at its doorbell. It ends
+ * that in NtContinue, with those registers (NtContinueEx), which is not one either. */
+static BOOL is_program_call( const struct kernel_frame *frame, BOOL continues )
 {
     const CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
     ULONG_PTR sp = (ULONG_PTR)(frame + 1);
 
-    if (horizon_suspend_pending) return FALSE;
     if (!area) return TRUE;
     if (area->InSimulation || area->InSyscallCallback) return FALSE;
+    if (horizon_suspend_pending)
+    {
+        if (continues) return FALSE;
+        horizon_suspend_pending = 0;  /* resumed before it got that far */
+    }
     return sp < area->EmulatorStackLimit || sp > area->EmulatorStackBase;
 }
 
@@ -153,12 +158,12 @@ static void enter_kernel( struct horizon_stop_state *stop, const struct kernel_f
 }
 
 /* Around a call from PE code. What it was in is for end_kernel_call: usually nothing. */
-static const struct kernel_frame *begin_kernel_call( const struct kernel_frame *frame )
+static const struct kernel_frame *begin_kernel_call( const struct kernel_frame *frame, BOOL continues )
 {
     struct horizon_stop_state *stop = horizon_stop_self;
     const struct kernel_frame *outer;
 
-    if (!stop || !is_program_call( frame )) return NULL;
+    if (!stop || !is_program_call( frame, continues )) return NULL;
     outer = stop->frame;
     enter_kernel( stop, frame );
     return outer;
@@ -786,7 +791,11 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     unsigned int table_idx = (syscall_id >> 12) & 3;
     unsigned int func_idx  = syscall_id & 0xfff;
     const struct kernel_frame *frame = (const struct kernel_frame *)stack_args - 1;
-    const struct kernel_frame *outer = begin_kernel_call( frame );
+    const struct kernel_frame *outer;
+    SYSTEM_SERVICE_TABLE *table = &KeServiceDescriptorTable[table_idx];
+    ULONG_PTR *handler = func_idx < table->ServiceLimit ? (ULONG_PTR *)table->ServiceTable[func_idx] : NULL;
+
+    outer = begin_kernel_call( frame, (void *)handler == (void *)NtContinue || (void *)handler == (void *)NtContinueEx );
 #ifdef __SWITCH__
     /* + and - ask for the launcher back. A thread cannot be ended from outside
      * on Horizon, so each ends itself here, where every one of them passes. */
@@ -798,14 +807,12 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     }
     horizon_thread_end_point();
 #endif
-    SYSTEM_SERVICE_TABLE *table = &KeServiceDescriptorTable[table_idx];
-    ULONG_PTR *handler;
     unsigned int arg_bytes;
     ULONG_PTR result;
     BOOL trace_syscall = &wine_nx_runtime_verbose && wine_nx_runtime_verbose &&
                          !(table_idx == 1 && func_idx == 1051); /* NtUserGetMessage idle polling */
 
-    if (func_idx >= table->ServiceLimit || !(handler = (ULONG_PTR *)table->ServiceTable[func_idx]))
+    if (!handler)
     {
         end_kernel_call( frame, outer );
         return STATUS_INVALID_SYSTEM_SERVICE;
@@ -1021,7 +1028,7 @@ NTSTATUS __wine_unix_call_dispatcher_impl( unixlib_handle_t handle, unsigned int
     NTSTATUS status;
 
     if (!table) return STATUS_INVALID_PARAMETER;
-    outer = begin_kernel_call( frame );
+    outer = begin_kernel_call( frame, FALSE );
     status = table[index]( args );
     end_kernel_call( frame, outer );
     return status;

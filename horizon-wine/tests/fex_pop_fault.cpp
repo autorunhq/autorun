@@ -1,4 +1,5 @@
 #include <FEXCore/Config/Config.h>
+#include "fex_halt.h"
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -68,14 +69,14 @@ int main(int argc, char** argv) {
   FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "1");
   FEXCore::HostFeatures features {};
   features.DCacheLineLog2 = 4;
-  features.HostType = FEXCore::HostFeatures::HostTypeEnum::Wow64;
+  features.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Wow64;
+  features.ProcessFeatures.Is64BitMode = wide;
   features.CPUMIDRs.assign(4, 0x411fd071);
   auto owner = FEXCore::Context::Context::CreateNewContext(features);
   context = owner.get();
   Syscalls syscalls;
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
   if (!context->InitCore()) return 2;
 
   struct Test { const char* name; std::vector<uint8_t> code; unsigned width; uintptr_t target; bool source_fault; };
@@ -135,7 +136,7 @@ int main(int argc, char** argv) {
     faults = 0;
     protected_page = (test.source_fault ? sp : test.target) & ~uintptr_t(4095);
     if (mprotect(reinterpret_cast<void*>(protected_page), 4096, test.source_fault ? PROT_NONE : PROT_READ)) return 2;
-    context->ExecuteThread(thread);
+    fex_halt::execute(&*context, thread);
     uint64_t result = 0;
     memcpy(&result, reinterpret_cast<void*>(test.target), test.width);
     const uint64_t mask = test.width == 8 ? ~0ULL : (1ULL << (test.width * 8)) - 1;

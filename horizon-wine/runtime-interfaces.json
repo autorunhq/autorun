@@ -10,6 +10,8 @@
   ],
   "ntdll.dll": ["include/wine/unixlib.h", "dlls/ntdll/unixlib.h", "dlls/ntdll/ntsyscalls.h"],
   "win32u.dll": ["include/wine/unixlib.h", "dlls/win32u/win32syscalls.h", "include/ntuser.h", "include/ntgdi.h"],
+  "libarm64ecfex.dll": ["horizon-wine/fex/unixlib.h"],
+  "libwow64fex.dll": ["horizon-wine/fex/unixlib.h"],
   "winebox64.dll": ["include/wine/unixlib.h", "dlls/winebox64/unixlib.h"],
   "ws2_32.dll": ["include/wine/unixlib.h", "dlls/ws2_32/ws2_32_private.h"],
   "crypt32.dll": ["include/wine/unixlib.h", "dlls/crypt32/crypt32_private.h"],

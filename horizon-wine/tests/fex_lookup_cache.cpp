@@ -1,5 +1,6 @@
 #include "Interface/Core/LookupCache.h"
 #include "cache_policy.h"
+#include "fex_halt.h"
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -62,7 +63,8 @@ int main(int argc, char** argv) {
   LogMan::Throw::InstallHandler([](const char* message) { fprintf(stderr, "%s\n", message); std::abort(); });
   FEXCore::HostFeatures features {};
   features.DCacheLineLog2 = 4;
-  features.HostType = FEXCore::HostFeatures::HostTypeEnum::Wow64;
+  features.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Wow64;
+  features.ProcessFeatures.Is64BitMode = wide;
   features.CPUMIDRs.assign(4, 0x411fd071);
   Syscalls syscalls;
   syscalls.wide_guest = wide;
@@ -70,7 +72,6 @@ int main(int argc, char** argv) {
   auto context = FEXCore::Context::Context::CreateNewContext(features);
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
   check(context->InitCore(), "core initialization failed");
   std::vector<FEXCore::Core::InternalThreadState*> threads;
   const unsigned thread_count = wide_host ? 4 : 16;
@@ -142,7 +143,7 @@ int main(int argc, char** argv) {
     state.rip = address;
     context->SetFlagsFromCompactedEFLAGS(thread, 0x202);
     evict_l1(cache, address);
-    context->ExecuteThread(thread);
+    fex_halt::execute(&*context, thread);
     check(state.gregs[FEXCore::X86State::REG_RAX] == (i & 1 ? 29 : 17), "dispatcher alias returned wrong code");
   }
   for (auto* item : threads) context->DestroyThread(item);

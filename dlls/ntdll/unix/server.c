@@ -991,7 +991,7 @@ NTSTATUS WINAPI NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
 
 #ifdef __SWITCH__
     if (horizon_suspend_pending && context &&
-        (context->ContextFlags & CONTEXT_ARM64_FULL) == CONTEXT_ARM64_FULL && is_arm64ec() &&
+        (context->ContextFlags & CONTEXT_ARM64_FULL) == CONTEXT_ARM64_FULL && NtCurrentTeb()->ChpeV2CpuAreaInfo &&
         !NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation &&
         !NtCurrentTeb()->ChpeV2CpuAreaInfo->InSyscallCallback)
     {

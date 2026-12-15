@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 horizon_wine = Path(__file__).resolve().parents[1]
-source = Path(os.environ.get('WINE_NX_FEX_DIR', horizon_wine / 'toolchains/fex-2609'))
+source = Path(os.environ.get('WINE_NX_FEX_DIR', horizon_wine / 'toolchains/fex-2612.1'))
 crt = source / 'Source/Windows/Common/CRT'
 header = (crt / 'HorizonHeap.h').read_text().replace('#pragma once', '')
 for include in ('../Priv.h', 'unixlib.h'):

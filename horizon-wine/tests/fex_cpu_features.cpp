@@ -1,5 +1,6 @@
 #include <Windows/Common/CPUFeatures.h>
 #include <FEXCore/Config/Config.h>
+#include "fex_halt.h"
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -42,10 +43,10 @@ int main(int argc, char** argv) {
   FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
   LogMan::Throw::InstallHandler([](const char* message) { fprintf(stderr, "%s\n", message); std::abort(); });
   auto features = FEX::Windows::CPUFeatures::FetchHostFeatures(true, wide ? FEXCore::HostFeatures::HostTypeEnum::Arm64ec :
-                                                                          FEXCore::HostFeatures::HostTypeEnum::Wow64);
+                                                                          FEXCore::HostFeatures::HostTypeEnum::Wow64, 1);
   assert(features.SupportsCRC);
   assert(!features.SupportsAES && !features.SupportsSHA && !features.SupportsPMULL_128Bit);
-  assert(!features.SupportsAtomics && !features.SupportsSVE128 && !features.SupportsSVE256);
+  assert(!features.SupportsAtomics && !features.SupportsSVE());
   {
     auto baseline = features;
     baseline.SupportsCRC = false;
@@ -59,7 +60,6 @@ int main(int argc, char** argv) {
   auto context = FEXCore::Context::Context::CreateNewContext(features);
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
   assert(context->InitCore());
   assert(context->RunCPUIDFunction(1, 0).ecx & (1u << 20));
   FEX::Windows::CPUFeatures windows(*context);
@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
         state.gregs[REG_RAX] = crc | (wide ? 0xabcdef1200000000ULL : 0);
         state.gregs[REG_RCX] = source;
         context->SetFlagsFromCompactedEFLAGS(thread, 0x246);
-        context->ExecuteThread(thread);
+        fex_halt::execute(&*context, thread);
         assert(state.gregs[REG_RAX] == reference_crc(crc, value, width));
         assert(context->ReconstructCompactedEFLAGS(thread, false, nullptr, 0) == 0x246);
         assert(state.gregs[REG_RCX] == source);

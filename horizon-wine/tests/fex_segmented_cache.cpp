@@ -1,5 +1,6 @@
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/CPUBackend.h"
+#include "fex_halt.h"
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -77,7 +78,8 @@ int main(int argc, char** argv) {
 
   FEXCore::HostFeatures features {};
   features.DCacheLineLog2 = 4;
-  features.HostType = FEXCore::HostFeatures::HostTypeEnum::Wow64;
+  features.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Wow64;
+  features.ProcessFeatures.Is64BitMode = wide;
   features.CPUMIDRs.assign(4, 0x411fd071);
   Syscalls syscalls;
   FEXCore::SignalDelegator signals;
@@ -86,7 +88,6 @@ int main(int argc, char** argv) {
   manager.SetCodeCacheLimit(64 * MiB);
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
   check(context->InitCore(), "initialization failed");
 
   FEXCore::Core::InternalThreadState* threads[2];
@@ -110,7 +111,7 @@ int main(int argc, char** argv) {
     state.rip = rip;
     state.gregs[FEXCore::X86State::REG_RSP] = Guest + 0x8000 + index * 4096;
     context->SetFlagsFromCompactedEFLAGS(thread, 0x202);
-    context->ExecuteThread(thread);
+    fex_halt::execute(&*context, thread);
     check(state.gregs[FEXCore::X86State::REG_RAX] == result, "execution returned the wrong value");
   };
   auto invalidate = [&](uintptr_t rip) {

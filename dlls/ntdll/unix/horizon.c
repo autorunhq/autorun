@@ -12932,8 +12932,8 @@ static void horizon_server_context_from_kernel( struct context_data *to, const T
 /* Pauses a thread that runs the program's code, the x86 emulator's included. In the
  * runtime's own it may hold any lock, malloc's and the registry's included: it is let
  * run on at once, and nothing here locks or allocates while it is paused there.
- * An ARM64EC thread stops at the emulator's next consistent point instead, as only
- * the emulator can say what its x86 registers are. */
+ * A thread whose emulator has a doorbell stops at its next consistent point instead,
+ * as only the emulator can say what the x86 registers are. */
 static int horizon_server_freeze_locked( struct horizon_server_object *object )
 {
     ThreadContext kernel;
@@ -19147,7 +19147,8 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
             break;
         case 0x3c:
             rec.ExceptionCode = (esr & 0xffff) == 0xcafe ? STATUS_ILLEGAL_INSTRUCTION : STATUS_BREAKPOINT;
-            if ((esr & 0xffff) == 0xcafe && is_arm64ec()) horizon_suspend_pending = 1;
+            /* FEX stops at the doorbell so, in an ARM64EC thread and in a 32-bit one */
+            if ((esr & 0xffff) == 0xcafe && data->teb->ChpeV2CpuAreaInfo) horizon_suspend_pending = 1;
             break;
         default:
             rec.ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;

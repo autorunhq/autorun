@@ -8,8 +8,8 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 horizon_wine = root / "horizon-wine"
-source = Path(os.environ.get("WINE_NX_FEX_DIR", horizon_wine / "toolchains/fex-2609"))
-build = Path(os.environ.get("WINE_NX_FEX_CORE_BUILD_DIR", horizon_wine / "toolchains/build-fex-2609-core-check"))
+source = Path(os.environ.get("WINE_NX_FEX_DIR", horizon_wine / "toolchains/fex-2612.1"))
+build = Path(os.environ.get("WINE_NX_FEX_CORE_BUILD_DIR", horizon_wine / "toolchains/build-fex-2612.1-core-check"))
 subprocess.run(["cmake", "--build", str(build), "--target", "FEXCore", "JemallocDummy", "Common", "-j", "4"], check=True)
 definitions = re.findall(r"^#define (CPU_FEATURE_\w+) (0x[0-9a-fA-F]+)",
                          (source / "Source/Windows/include/winternl.h").read_text(), re.M)
