@@ -1608,15 +1608,20 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         {
             if (info)
             {
-                struct pe_image_info pe_info;
 #ifdef __SWITCH__
-                if (handle == NtCurrentProcess())
+                if (handle != NtCurrentProcess())  /* any other handle is to this process too */
                 {
-                    memcpy( info, &main_image_info, sizeof(main_image_info) );
-                    ret = STATUS_SUCCESS;
-                    break;
+                    SERVER_START_REQ( get_process_info )
+                    {
+                        req->handle = wine_server_obj_handle( handle );
+                        ret = wine_server_call( req );
+                    }
+                    SERVER_END_REQ;
                 }
-#endif
+                if (!ret) memcpy( info, &main_image_info, sizeof(main_image_info) );
+#else
+                struct pe_image_info pe_info;
+
                 SERVER_START_REQ( get_process_info )
                 {
                     req->handle = wine_server_obj_handle( handle );
@@ -1625,6 +1630,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                         virtual_fill_image_information( &pe_info, info );
                 }
                 SERVER_END_REQ;
+#endif
             }
             else ret = STATUS_ACCESS_VIOLATION;
         }

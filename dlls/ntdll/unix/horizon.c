@@ -471,6 +471,7 @@ struct horizon_fd_queue
 #define HORIZON_REQ_INIT_FIRST_THREAD 5
 #define HORIZON_REQ_INIT_THREAD 6
 #define HORIZON_REQ_TERMINATE_THREAD 8
+#define HORIZON_REQ_GET_PROCESS_INFO 9
 #define HORIZON_REQ_GET_THREAD_INFO 14
 #define HORIZON_REQ_GET_THREAD_TIMES 15
 #define HORIZON_REQ_SET_THREAD_INFO 16
@@ -484,6 +485,8 @@ struct horizon_fd_queue
 #define HORIZON_REQ_COMPARE_OBJECTS 25
 #define HORIZON_REQ_SET_OBJECT_PERMANENCE 26
 #define HORIZON_REQ_OPEN_PROCESS 27
+#define HORIZON_REQ_READ_PROCESS_MEMORY 84
+#define HORIZON_REQ_WRITE_PROCESS_MEMORY 85
 #define HORIZON_REQ_OPEN_THREAD 28
 #define HORIZON_REQ_SELECT 29
 #define HORIZON_REQ_CREATE_EVENT 30
@@ -711,6 +714,8 @@ struct horizon_fd_queue
 #define HORIZON_CURRENT_PROCESS_HANDLE 0xffffffffu
 #define HORIZON_PROCESS_ALL_ACCESS 0x001fffffu
 #define HORIZON_PROCESS_QUERY_LIMITED_INFORMATION 0x1000u
+#define HORIZON_PROCESS_VM_READ 0x0010u
+#define HORIZON_PROCESS_VM_WRITE 0x0020u
 #define HORIZON_THREAD_CREATE_SUSPENDED 0x00000001u
 #define HORIZON_SET_THREAD_INFO_PRIORITY 0x01u
 #define HORIZON_SET_THREAD_INFO_BASE_PRIORITY 0x02u
@@ -720,6 +725,8 @@ struct horizon_fd_queue
 #define HORIZON_IMAGE_FILE_MACHINE_AMD64 0x8664
 #define HORIZON_IMAGE_FILE_MACHINE_I386 0x014c
 static unsigned short horizon_process_machine = HORIZON_IMAGE_FILE_MACHINE_ARM64;
+static unsigned long long horizon_process_peb; /* horizon_server_objects_mutex */
+static long long horizon_process_start_time;   /* horizon_server_objects_mutex */
 unsigned int horizon_set_process_machine( unsigned short machine )
 {
     if (machine != HORIZON_IMAGE_FILE_MACHINE_ARM64 &&
@@ -1060,6 +1067,23 @@ struct horizon_get_thread_info_reply
     int suspend_count;
     unsigned int flags;
     unsigned int desc_len;
+};
+
+struct horizon_get_process_info_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int pid;
+    unsigned int ppid;
+    unsigned long long affinity;
+    unsigned long long peb;
+    long long start_time;
+    long long end_time;
+    unsigned int session_id;
+    int exit_code;
+    unsigned short priority;
+    unsigned short base_priority;
+    unsigned short disable_boost;
+    unsigned short machine;
 };
 
 struct horizon_get_thread_times_request
@@ -3132,7 +3156,7 @@ struct horizon_window_shm
 };
 
 /* queue_shm_t. Its access time stays 0, so win32u always asks get_message
- * instead of trusting the bits to skip it; hooks are not supported. */
+ * instead of trusting the bits to skip it. */
 struct horizon_queue_shm
 {
     long long access_time;
@@ -5227,19 +5251,24 @@ static unsigned int horizon_process_map_access( unsigned int access )
     return access;
 }
 
-unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_PTR *mask )
+static unsigned int horizon_server_check_process_handle_locked( unsigned int handle, unsigned int right )
 {
     struct horizon_server_handle_entry *entry;
-    unsigned int status = HORIZON_STATUS_SUCCESS;
+
+    if (handle == HORIZON_CURRENT_PROCESS_HANDLE) return HORIZON_STATUS_SUCCESS;
+    if (!(entry = horizon_server_find_handle_locked( handle ))) return HORIZON_STATUS_INVALID_HANDLE;
+    if (entry->object->type != HORIZON_SERVER_OBJECT_PROCESS) return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    if (!(entry->access & right)) return HORIZON_STATUS_ACCESS_DENIED;
+    return HORIZON_STATUS_SUCCESS;
+}
+
+unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_PTR *mask )
+{
+    unsigned int status;
 
     if (!mask) return HORIZON_STATUS_ACCESS_VIOLATION;
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (handle != HORIZON_CURRENT_PROCESS_HANDLE)
-    {
-        if (!(entry = horizon_server_find_handle_locked( handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
-        else if (entry->object->type != HORIZON_SERVER_OBJECT_PROCESS) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-        else if (!(entry->access & HORIZON_PROCESS_QUERY_LIMITED_INFORMATION)) status = HORIZON_STATUS_ACCESS_DENIED;
-    }
+    status = horizon_server_check_process_handle_locked( handle, HORIZON_PROCESS_QUERY_LIMITED_INFORMATION );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     if (!status) *mask = horizon_get_system_affinity_mask();
     return status;
@@ -7553,7 +7582,12 @@ static int horizon_server_handle_init_process_done( struct horizon_server_connec
     }
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (connection->thread) connection->thread->thread.teb = request->teb;
+    if (connection->thread)
+    {
+        connection->thread->thread.teb = request->teb;
+        horizon_process_start_time = connection->thread->thread.creation_time;
+    }
+    horizon_process_peb = request->peb;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     memset( &reply, 0, sizeof(reply) );
@@ -7702,6 +7736,53 @@ static int horizon_server_handle_open_process( struct horizon_server_connection 
     {
         entry->access = horizon_process_map_access( request->access );
         reply.handle = entry->handle;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+struct horizon_process_handle_request
+{
+    struct horizon_server_request_header header;
+    unsigned int handle;
+};
+
+/* A handle to a process is always to this one, whose memory the client reaches
+ * itself (NtReadVirtualMemory), as it can take a fault on the way. The server
+ * says whether the handle allows it. */
+static int horizon_server_handle_process_memory( struct horizon_server_connection *connection,
+                                                 const unsigned char *message, unsigned int right )
+{
+    const struct horizon_process_handle_request *request = (const void *)message;
+    unsigned int status;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    status = horizon_server_check_process_handle_locked( request->handle, right );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_status( connection->reply_fd, status );
+}
+
+/* What a process handle says of the one process there is: it runs, at normal priority. */
+static int horizon_server_handle_get_process_info( struct horizon_server_connection *connection,
+                                                   const unsigned char *message )
+{
+    const struct horizon_process_handle_request *request = (const void *)message;
+    struct horizon_get_process_info_reply reply = {0};
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    reply.header.error = horizon_server_check_process_handle_locked( request->handle,
+                                                                     HORIZON_PROCESS_QUERY_LIMITED_INFORMATION );
+    if (!reply.header.error)
+    {
+        reply.pid = connection->pid;
+        reply.affinity = horizon_get_system_affinity_mask();
+        reply.peb = horizon_process_peb;
+        reply.start_time = horizon_process_start_time;
+        reply.session_id = 1;
+        reply.exit_code = HORIZON_STATUS_PENDING;
+        reply.priority = 2; /* PROCESS_PRIOCLASS_NORMAL */
+        reply.base_priority = 8;
+        reply.machine = horizon_process_machine;
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
@@ -17728,6 +17809,15 @@ static void *horizon_server_thread( void *param )
             break;
         case HORIZON_REQ_SET_OBJECT_PERMANENCE:
             status = horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_SUCCESS );
+            break;
+        case HORIZON_REQ_READ_PROCESS_MEMORY:
+            status = horizon_server_handle_process_memory( connection, message, HORIZON_PROCESS_VM_READ );
+            break;
+        case HORIZON_REQ_WRITE_PROCESS_MEMORY:
+            status = horizon_server_handle_process_memory( connection, message, HORIZON_PROCESS_VM_WRITE );
+            break;
+        case HORIZON_REQ_GET_PROCESS_INFO:
+            status = horizon_server_handle_get_process_info( connection, message );
             break;
         case HORIZON_REQ_OPEN_PROCESS:
             status = horizon_server_handle_open_process( connection, message );
