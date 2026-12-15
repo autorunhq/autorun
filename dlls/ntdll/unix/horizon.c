@@ -9454,12 +9454,18 @@ static void horizon_server_collect_windows_from_point_locked( struct horizon_use
 {
     struct horizon_rectangle window_rect, client_rect;
     struct horizon_user_window *child;
+    int is_root = !window->parent;
 
-    horizon_server_window_screen_rects_locked( window, &window_rect, &client_rect );
-    if (!horizon_server_point_in_rect( &window_rect, x, y )) return;
+    if (!is_root)
+    {
+        if ((window->ex_style & (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) ==
+            (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) return;
+        horizon_server_window_screen_rects_locked( window, &window_rect, &client_rect );
+        if (!horizon_server_point_in_rect( &window_rect, x, y )) return;
+    }
 
-    if (!(window->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) &&
-        horizon_server_point_in_rect( &client_rect, x, y ))
+    if (is_root || (!(window->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) &&
+                    horizon_server_point_in_rect( &client_rect, x, y )))
     {
         for (child = horizon_windows; child; child = child->next)
         {
@@ -9576,6 +9582,51 @@ static struct horizon_user_window *horizon_server_shallow_window_from_point_lock
         if (horizon_server_point_in_rect( &rect, x, y )) return window;
     }
     return NULL;
+}
+
+static struct horizon_user_window *horizon_server_child_window_from_point_locked(
+    struct horizon_user_window *parent, int x, int y )
+{
+    struct horizon_user_window *child;
+    struct horizon_rectangle rect, client;
+
+    horizon_server_window_screen_rects_locked( parent, &rect, &client );
+    if ((parent->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) ||
+        !horizon_server_point_in_rect( &client, x, y ))
+        return parent;
+
+    for (child = horizon_windows; child; child = child->next)
+    {
+        struct horizon_rectangle crect, cclient;
+
+        if (child->parent != parent->handle) continue;
+        if (!(child->style & HORIZON_WS_VISIBLE)) continue;
+        if ((child->ex_style & (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) ==
+            (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) continue;
+        horizon_server_window_screen_rects_locked( child, &crect, &cclient );
+        if (!horizon_server_point_in_rect( &crect, x, y )) continue;
+        if ((child->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) ||
+            !horizon_server_point_in_rect( &cclient, x, y ))
+            return child;
+        return horizon_server_child_window_from_point_locked( child, x, y );
+    }
+    return parent;
+}
+
+static struct horizon_user_window *horizon_server_mouse_target_from_point_locked(
+    struct horizon_user_window *scope, int x, int y )
+{
+    struct horizon_user_window *deep, *win, *parent;
+
+    if (!scope) return NULL;
+    horizon_server_map_point_raw_to_virt_locked( &x, &y );
+    deep = horizon_server_child_window_from_point_locked( scope, x, y );
+    if (!deep || deep->tid == scope->tid) return scope;
+    win = deep;
+    while (win->parent && (parent = horizon_server_find_window_locked( win->parent )) &&
+           parent->tid == deep->tid)
+        win = parent;
+    return win;
 }
 
 void wine_nx_runtime_trace( const char *msg );  /* weak, defined below */
@@ -9997,8 +10048,12 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
         desktop->cursor.last_change = time;
 
         if (input && input->capture) target = horizon_server_find_window_locked( input->capture );
-        if (!target && request->win) target = horizon_server_find_window_locked( request->win );
-        if (!target) target = horizon_server_shallow_window_from_point_locked( x, y );
+        if (!target)
+        {
+            if (request->win) target = horizon_server_find_window_locked( request->win );
+            if (!target) target = horizon_server_shallow_window_from_point_locked( x, y );
+            target = horizon_server_mouse_target_from_point_locked( target, x, y );
+        }
         if (target) target_handle = target->handle;
         horizon_server_log_mouse_target_locked( target, x, y, input ? input->capture : 0 );
         if (target) input = horizon_server_input_shared_locked( target->tid );
@@ -10023,8 +10078,8 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
             if (!(flags & event->flag)) continue;
             if (event->down) horizon_mouse_buttons |= event->mk;
             else horizon_mouse_buttons &= ~event->mk;
-            if (input) input->keystate[event->vk] = event->down ? 0x80 : 0;
-            desktop->keystate[event->vk] = event->down ? 0x80 : 0;
+            if (input) input->keystate[event->vk] = event->down ? (input->keystate[event->vk] | 0x80) : (input->keystate[event->vk] & ~0x80);
+            desktop->keystate[event->vk] = event->down ? (desktop->keystate[event->vk] | 0xc0) : (desktop->keystate[event->vk] & ~0x80);
             if (!legacy) continue;
             if ((status = horizon_server_queue_mouse_locked( target, event->msg,
                                                              horizon_mouse_buttons, x, y, time,
