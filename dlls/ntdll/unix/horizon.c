@@ -3372,6 +3372,7 @@ struct horizon_server_object
     unsigned int file_sharing;      /* FILE_SHARE_* it was opened with, when file_shared */
     int file_shared;                /* opened by create_file, whose sharing mode is known */
     int file_is_dir;
+    int file_is_null;               /* the null device */
     unsigned int pipe_flags;
     unsigned int dir_enum_index;
     int dir_queried;                /* a directory query has run on this handle */
@@ -12444,7 +12445,7 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
     }
     else
     {
-        reply.type = HORIZON_FD_TYPE_FILE;
+        reply.type = entry->object->file_is_null ? HORIZON_FD_TYPE_CHAR : HORIZON_FD_TYPE_FILE;
         slot = horizon_server_queue_fd( entry->object->file_fd, request->handle );
         /* The client's cached copy shares this fd's position (libsysbase's dup) and
          * keeps the file open, and Horizon cannot rename or delete an open file.
@@ -14128,6 +14129,114 @@ static int horizon_server_handle_set_named_pipe_info( struct horizon_server_conn
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+/* The null device, NUL: reading it gives nothing, and it takes whatever is
+ * written. Programs send output they do not want there. */
+static int horizon_null_open_r( struct _reent *r, void *fd, const char *path, int flags, int mode )
+{
+    (void)r; (void)fd; (void)path; (void)flags; (void)mode;
+    return 0;
+}
+
+static int horizon_null_close_r( struct _reent *r, void *fd )
+{
+    (void)r; (void)fd;
+    return 0;
+}
+
+static ssize_t horizon_null_read_r( struct _reent *r, void *fd, char *buffer, size_t size )
+{
+    (void)r; (void)fd; (void)buffer; (void)size;
+    return 0;
+}
+
+static ssize_t horizon_null_write_r( struct _reent *r, void *fd, const char *buffer, size_t size )
+{
+    (void)r; (void)fd; (void)buffer;
+    return size;
+}
+
+static off_t horizon_null_seek_r( struct _reent *r, void *fd, off_t offset, int whence )
+{
+    (void)r; (void)fd; (void)offset; (void)whence;
+    return 0;
+}
+
+static int horizon_null_fstat_r( struct _reent *r, void *fd, struct stat *st )
+{
+    (void)r; (void)fd;
+    memset( st, 0, sizeof(*st) );
+    st->st_mode = S_IFCHR | 0666;
+    st->st_nlink = 1;
+    return 0;
+}
+
+static const devoptab_t horizon_null_devoptab =
+{
+    .name       = "winenull",
+    .structSize = 1,
+    .open_r     = horizon_null_open_r,
+    .close_r    = horizon_null_close_r,
+    .write_r    = horizon_null_write_r,
+    .read_r     = horizon_null_read_r,
+    .seek_r     = horizon_null_seek_r,
+    .fstat_r    = horizon_null_fstat_r,
+};
+
+static int horizon_null_device = -1;
+
+static void horizon_null_device_init( void )
+{
+    horizon_null_device = AddDevice( &horizon_null_devoptab );
+}
+
+static int horizon_null_device_name( const unsigned char *data, unsigned int data_size )
+{
+    static const char *const names[] = { "\\??\\nul", "\\device\\null" };
+    unsigned int i, j;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        if (data_size != strlen( names[i] ) * sizeof(unsigned short)) continue;
+        for (j = 0; names[i][j]; j++)
+        {
+            unsigned short c;
+
+            memcpy( &c, data + j * sizeof(c), sizeof(c) );
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != names[i][j]) break;
+        }
+        if (!names[i][j]) return 1;
+    }
+    return 0;
+}
+
+static unsigned int horizon_server_open_null_device( const struct horizon_open_file_object_request *request,
+                                                     unsigned int *handle )
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    unsigned int access = horizon_file_map_access( request->access );
+    struct horizon_server_handle_entry *entry;
+    int fd;
+
+    if (request->options & (HORIZON_FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE)) return HORIZON_STATUS_INVALID_PARAMETER;
+    pthread_once( &once, horizon_null_device_init );
+    if (horizon_null_device == -1) return HORIZON_STATUS_NO_MEMORY;
+    if ((fd = open( "winenull:", O_RDWR )) == -1) return horizon_server_errno_status( errno );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if ((entry = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_FILE )))
+    {
+        entry->object->file_fd = fd;
+        entry->object->file_access = access;
+        entry->object->file_options = request->options;
+        entry->object->file_is_null = 1;
+        *handle = entry->handle;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (entry) return HORIZON_STATUS_SUCCESS;
+    close( fd );
+    return HORIZON_STATUS_NO_MEMORY;
+}
+
 static int horizon_server_handle_open_file_object( struct horizon_server_connection *connection,
                                                    const unsigned char *message,
                                                    const unsigned char *data, unsigned int data_size )
@@ -14140,6 +14249,11 @@ static int horizon_server_handle_open_file_object( struct horizon_server_connect
     int is_nsi = horizon_nsi_device_name( data, data_size );
 
     memset( &reply, 0, sizeof(reply) );
+    if (horizon_null_device_name( data, data_size ))
+    {
+        reply.header.error = horizon_server_open_null_device( request, &reply.handle );
+        return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+    }
 
     /* accept "\Device\Afd" and "\Device\Afd\..." in any case */
     if (chars >= 11)

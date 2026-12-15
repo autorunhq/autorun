@@ -7849,6 +7849,8 @@ NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
             info->DeviceType = FILE_DEVICE_TAPE;
             break;
         }
+#elif defined(__SWITCH__)
+        info->DeviceType = FILE_DEVICE_NULL;  /* the only one the Horizon server has */
 #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__APPLE__)
         {
             int d_type;
