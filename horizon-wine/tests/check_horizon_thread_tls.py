@@ -8,6 +8,9 @@ root = Path(__file__).resolve().parents[2]
 source = (root / 'dlls/ntdll/unix/horizon.c').read_text()
 start = source.index('static Result check_thread_local_range(')
 end = source.index('\nstatic void *horizon_mmap_fixed(', start)
+threads = (root / 'dlls/ntdll/unix/horizon_threads.h').read_text()
+zombies = '\n'.join(threads[(first := threads.index(name)):threads.index('\n};\n', first) + 4]
+                    for name in ('struct horizon_zombie\n', 'struct horizon_zombie_list\n'))
 fixture = r'''
 #include <assert.h>
 #include <errno.h>
@@ -15,6 +18,7 @@ fixture = r'''
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "wine/rbtree.h"
 typedef uint64_t u64;
@@ -28,6 +32,7 @@ typedef struct { u64 addr, size; u32 type; } MemoryInfo;
 #define Module_Kernel 1
 #define KernelError_InvalidMemoryState 106
 #define KernelError_OutOfMemory 104
+#define KernelError_OutOfResource 103
 #define MAKERESULT(module, code) ((module) | ((code) << 9))
 #define MemType_ThreadLocal 12
 #define InfoType_ResourceLimit 9
@@ -52,6 +57,38 @@ static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned creates, closes, live, collisions, query_error, create_error, close_error;
 static unsigned resource_info, resource_closes;
 static u64 collision_address = 0x2ddf000, tls_address;
+static s64 threads_used = 96;
+static u64 clock_ns = 1000000000, place_at;
+static unsigned sleeps, notes, joined, thread_ended;
+static struct { unsigned tebs; } horizon_lifecycle;
+@ZOMBIES@
+static struct horizon_zombie_list horizon_server_zombies = { .lock = PTHREAD_MUTEX_INITIALIZER };
+extern volatile int wine_nx_quit_requested;
+volatile int wine_nx_quit_requested;
+int horizon_pthread_ended( pthread_t thread );
+unsigned int horizon_join_ended_thread( void );
+static u64 armGetSystemTick(void) { return clock_ns; }
+static u64 armTicksToNs(u64 ticks) { return ticks; }
+static Result svcWaitSynchronizationSingle(Handle handle, u64 timeout) {
+  (void)handle;
+  assert(!timeout);
+  return thread_ended ? 0 : 1;
+}
+unsigned int horizon_join_ended_thread(void) {  /* dlls/ntdll/unix/thread.c */
+  if (!joined) return 0;
+  --joined;
+  --threads_used;
+  return 1;
+}
+/* nobody waits for a place with the mappings locked */
+static void svcSleepThread(s64 ns) {
+  assert(!pthread_mutex_trylock(&mapping_mutex));
+  pthread_mutex_unlock(&mapping_mutex);
+  assert(ns > 0 && ns <= 20000000);
+  ++sleeps;
+  clock_ns += ns;
+  if (place_at && clock_ns >= place_at) --threads_used, place_at = 0;
+}
 static Result svcGetInfo(u64 *value, int type, Handle handle, u64 id) {
   assert(type == InfoType_ResourceLimit && handle == INVALID_HANDLE && id == 0);
   if (!resource_info) return 1;
@@ -60,7 +97,7 @@ static Result svcGetInfo(u64 *value, int type, Handle handle, u64 id) {
 }
 static Result svcGetResourceLimitCurrentValue(s64 *value, Handle handle, int resource) {
   assert(handle == 0xf000 && resource == LimitableResource_Threads);
-  *value = 96;
+  *value = threads_used;
   return 0;
 }
 static Result svcGetResourceLimitLimitValue(s64 *value, Handle handle, int resource) {
@@ -69,6 +106,7 @@ static Result svcGetResourceLimitLimitValue(s64 *value, Handle handle, int resou
   return 0;
 }
 static void wine_nx_runtime_trace(const char *message) {
+  if (strstr(message, "still waiting for a place")) { ++notes; return; }
   assert(strstr(message, "[THREAD] create failed"));
   if (resource_info) assert(strstr(message, "threads=96/96"));
 }
@@ -79,6 +117,7 @@ Result __real_svcCreateThread(Handle *handle, ThreadFunc fn, void *arg, void *st
   assert(fn == entry && arg == (void *)1 && stack == (void *)2 && priority == 0x3b && core == -2);
   ++creates;
   if (create_error) return create_error;
+  if (horizon_lifecycle.tebs && !wine_nx_quit_requested) assert(threads_used < 96);
   *handle = creates;
   ++live;
   tls_address = collisions ? (--collisions, collision_address) : 0x38000000;
@@ -86,8 +125,6 @@ Result __real_svcCreateThread(Handle *handle, ThreadFunc fn, void *arg, void *st
 }
 static Result svcCloseHandle(Handle handle) {
   if (handle == 0xf000) {
-    assert(!pthread_mutex_trylock(&mapping_mutex));
-    pthread_mutex_unlock(&mapping_mutex);
     ++resource_closes;
     return 0;
   }
@@ -121,6 +158,51 @@ static void close_thread(Handle handle) {
   assert(!pthread_mutex_lock(&mapping_mutex));
   assert(!svcCloseHandle(handle));
   assert(!pthread_mutex_unlock(&mapping_mutex));
+}
+static void *ended_thread(void *arg) { return arg; }
+/* A creation at the limit while a program runs. */
+static void check_limit(void) {
+  const Result refused = MAKERESULT(Module_Kernel, KernelError_OutOfResource);
+  struct horizon_zombie *zombie = calloc(1, sizeof(*zombie));
+  Handle handle = 0;
+  unsigned before;
+
+  resource_info = 1;
+  horizon_lifecycle.tebs = 1;
+  /* a server thread that has ended makes room at once, one that has not is left alone */
+  assert(zombie && !pthread_create(&zombie->thread, NULL, ended_thread, NULL));
+  horizon_server_zombies.head = zombie;
+  horizon_server_zombies.pending = 1;
+  assert(!horizon_reap_ended_threads() && horizon_server_zombies.head == zombie);
+  thread_ended = 1;
+  assert(horizon_reap_ended_threads() == 1 && !horizon_server_zombies.head && !horizon_server_zombies.pending);
+  thread_ended = 0;
+  joined = 1;  /* so does the Wine thread that ended last */
+  assert(threads_used == 96 && !create(&handle) && !sleeps);
+  close_thread(handle);
+  /* a thread that ends later gives its place, with nothing asked of the kernel until then */
+  threads_used = 96;
+  place_at = clock_ns + 300000000;
+  before = creates;
+  assert(!create(&handle) && creates == before + 1 && sleeps > 50 && sleeps < 70 && !notes);
+  close_thread(handle);
+  /* none ends: refused after 20 s, with a note every 5 s */
+  threads_used = 96;
+  before = creates;
+  handle = 0xfeed;
+  u64 from = clock_ns;
+  assert(create(&handle) == refused && handle == 0xfeed && creates == before);
+  assert(clock_ns - from >= 20000000000ull && clock_ns - from < 20100000000ull && notes == 3);
+  /* a program that is closing, and the runtime before there is one, are refused at once */
+  sleeps = 0;
+  create_error = refused;
+  wine_nx_quit_requested = 1;
+  assert(create(&handle) == refused && creates == before + 1 && !sleeps);
+  wine_nx_quit_requested = 0;
+  horizon_lifecycle.tebs = 0;
+  assert(create(&handle) == refused && creates == before + 2 && !sleeps);
+  create_error = 0;
+  resource_info = 0;
 }
 int main(void) {
   Handle handle = 0;
@@ -203,12 +285,14 @@ int main(void) {
   close_thread(creates);
   assert(!pthread_mutex_trylock(&mapping_mutex));
   assert(!pthread_mutex_unlock(&mapping_mutex));
+  check_limit();
   puts("Horizon thread TLS: guest reservations, unused anchor arenas, section holes, 64-bit addresses and failure cleanup passed");
+  puts("Horizon thread limit: ended threads joined, places waited for and refusals passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='horizon-thread-tls-') as directory:
     path = Path(directory)
-    (path / 'tls.c').write_text(fixture + source[start:end] + tests)
+    (path / 'tls.c').write_text(fixture.replace('@ZOMBIES@', zombies) + source[start:end] + tests)
     subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-pthread', '-fsanitize=address,undefined', '-I', str(root / 'include'),
                     str(path / 'tls.c'), '-o', str(path / 'tls')], check=True)

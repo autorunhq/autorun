@@ -65,7 +65,7 @@ struct horizon_get_handle_fd_reply
     unsigned int options;
 };
 struct horizon_server_connection { int reply_fd; };
-struct horizon_server_object { int type, file_fd, file_is_dir; unsigned int file_access, file_options; };
+struct horizon_server_object { int type, file_fd, file_is_dir; unsigned int file_access, file_options; int file_is_null; };
 struct horizon_server_handle_entry { struct horizon_server_object *object; };
 
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -101,7 +101,7 @@ static int horizon_server_write_reply( int fd, const void *reply, unsigned int s
 static struct horizon_get_handle_fd_reply file_fd( unsigned int access, unsigned int options )
 {
     struct horizon_server_object object = { HORIZON_SERVER_OBJECT_FILE, 7, 0,
-                                            horizon_file_map_access( access ), options };
+                                            horizon_file_map_access( access ), options, 0 };
     struct horizon_get_handle_fd_request request = { { 0, 0, 0 }, 0x40 };
     struct horizon_server_connection connection = { 3 };
 
@@ -113,10 +113,22 @@ static struct horizon_get_handle_fd_reply file_fd( unsigned int access, unsigned
     return last_reply;
 }
 
+/* The null device is a file to the server and a character device to the program. */
+static void null_device( void )
+{
+    struct horizon_server_object object = { HORIZON_SERVER_OBJECT_FILE, 7, 0, FILE_READ_DATA, 0x60, 1 };
+    struct horizon_get_handle_fd_request request = { { 0, 0, 0 }, 0x40 };
+    struct horizon_server_connection connection = { 3 };
+
+    entry.object = &object;
+    assert( !horizon_server_handle_get_handle_fd( &connection, (const unsigned char *)&request ) );
+    assert( !last_reply.header.error && last_reply.type == HORIZON_FD_TYPE_CHAR && queued_fd == 7 );
+}
+
 /* What a request for this kind of handle answers when the table is full. */
 static void table_full( int type )
 {
-    struct horizon_server_object object = { type, 7, 0, FILE_READ_DATA, 0x60 };
+    struct horizon_server_object object = { type, 7, 0, FILE_READ_DATA, 0x60, 0 };
     struct horizon_get_handle_fd_request request = { { 0, 0, 0 }, 0x40 };
     struct horizon_server_connection connection = { 3 };
 
@@ -133,7 +145,7 @@ static void table_full( int type )
  * closes any other. */
 static int files_until_full( void )
 {
-    struct horizon_server_object object = { HORIZON_SERVER_OBJECT_FILE, -1, 0, FILE_READ_DATA, 0x60 };
+    struct horizon_server_object object = { HORIZON_SERVER_OBJECT_FILE, -1, 0, FILE_READ_DATA, 0x60, 0 };
     struct horizon_get_handle_fd_request request = { { 0, 0, 0 }, 0x40 };
     struct horizon_server_connection connection = { 3 };
     struct rlimit limit = { 1024, 1024 };
@@ -174,6 +186,8 @@ int main( void )
     assert( !file_fd( 0x10000000, 0x60 ).cacheable );
     /* FILE_DELETE_ON_CLOSE deletes it when the last handle closes. */
     assert( !file_fd( 0x80100080, 0x60 | 0x1000 ).cacheable );
+
+    null_device();
 
     /* Caching stops at half of the table. */
     next_slot = HORIZON_FD_CACHE_SLOTS - 1;
