@@ -1352,6 +1352,10 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                 debug = wine_server_ptr_handle( reply->debug );
             }
             SERVER_END_REQ;
+#ifdef __SWITCH__
+            /* Horizon's server has no debug info: no debugger is ever attached. */
+            if (ret == STATUS_NOT_IMPLEMENTED) ret = STATUS_PORT_NOT_SET;
+#endif
             if (ret == STATUS_SUCCESS)
             {
                 *(DWORD_PTR *)info = ~0ul;
@@ -1400,6 +1404,13 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                     *(DWORD *)info = reply->debug_children;
                 }
                 SERVER_END_REQ;
+#ifdef __SWITCH__
+                if (ret == STATUS_NOT_IMPLEMENTED)
+                {
+                    *(DWORD *)info = 1;  /* not debugged, as on Windows */
+                    ret = STATUS_PORT_NOT_SET;
+                }
+#endif
                 if (ret == STATUS_SUCCESS) NtClose( debug );
                 else if (ret == STATUS_PORT_NOT_SET) ret = STATUS_SUCCESS;
             }
@@ -1427,6 +1438,13 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
             *(HANDLE *)info = wine_server_ptr_handle( reply->debug );
         }
         SERVER_END_REQ;
+#ifdef __SWITCH__
+        if (ret == STATUS_NOT_IMPLEMENTED)
+        {
+            *(HANDLE *)info = 0;
+            ret = STATUS_PORT_NOT_SET;
+        }
+#endif
         break;
 
     case ProcessHandleCount:

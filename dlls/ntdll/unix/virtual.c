@@ -2990,6 +2990,17 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
         }
         SERVER_END_REQ;
 
+#ifdef __SWITCH__
+        /* Carafe: Windows never reports an empty region. When the server has no
+         * committed range for this view (it does not know the view, or refuses the
+         * offset), describe the rest of the view from the page bits, as for views
+         * without SEC_RESERVE, so a VirtualQuery walk keeps moving. */
+        if (!size && offset < view->size)
+        {
+            size = min( view->size - offset, max_size );
+            return get_vprot_range_size( base, size, vprot_mask, vprot );
+        }
+#endif
         if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
     }
     else size = min( view->size - offset, max_size );
