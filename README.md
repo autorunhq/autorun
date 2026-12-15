@@ -255,6 +255,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | Project | License | Used for |
 |---|---|---|
 | [Wine](https://www.winehq.org) | LGPL-2.1-or-later | The Windows API, loader and graphics layers; this repository is a Wine fork |
+| [Carafe](https://github.com/carafe-nx/carafe) | LGPL-2.1-or-later | Fixes to the runtime: windows, hooks, the mouse and files |
 | [FEX](https://github.com/FEX-Emu/FEX) | MIT | Running 32-bit and 64-bit x86 code |
 | [Box64](https://github.com/ptitSeb/box64) (ptitSeb and contributors) | MIT | Running 32-bit x86 code |
 | [DXVK](https://github.com/doitsujin/dxvk) | zlib/libpng | Direct3D 8 to 11 over Vulkan |
