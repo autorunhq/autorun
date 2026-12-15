@@ -4891,6 +4891,30 @@ NTSTATUS ntdll_get_unix_file_name( const WCHAR *dos, char **unix_name, UINT disp
  *
  * Unmount the specified device.
  */
+#ifdef __SWITCH__
+/* The file systems here have no inode numbers: libnx says 0 for every file. A
+ * file's path, in any case, stands in for one: 128 bits of it, as two FNV-1a
+ * hashes that start from different values. */
+static NTSTATUS horizon_file_path_id( HANDLE handle, ULONGLONG id[2] )
+{
+    unsigned char *path, *p;
+    NTSTATUS status;
+
+    if ((status = server_get_unix_name( handle, (char **)&path ))) return status;
+    id[0] = 0xcbf29ce484222325ull;
+    id[1] = 0x84222325cbf29ce4ull;
+    for (p = path; *p; p++)
+    {
+        unsigned char ch = *p >= 'A' && *p <= 'Z' ? *p + 'a' - 'A' : *p;
+
+        id[0] = (id[0] ^ ch) * 0x100000001b3ull;
+        id[1] = (id[1] ^ ch) * 0x100000001b3ull;
+    }
+    free( path );
+    return STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS unmount_device( HANDLE handle )
 {
     NTSTATUS status;
@@ -7329,11 +7353,25 @@ NTSTATUS WINAPI NtFsControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         {
             status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL );
             if (status) break;
+#ifdef __SWITCH__
+            st.st_ino = 0;
+#endif
             fstat( fd, &st );
             if (needs_close) close( fd );
             memset( info, 0, sizeof(*info) );
             memcpy( info->ObjectId, &st.st_dev, sizeof(st.st_dev) );
             memcpy( info->ObjectId + 8, &st.st_ino, sizeof(st.st_ino) );
+#ifdef __SWITCH__
+            /* CopyFileW() takes two files with the same id for one, and refuses
+             * to copy it onto itself: every file that was there already. */
+            if (!st.st_ino)
+            {
+                ULONGLONG id[2];
+
+                if ((status = horizon_file_path_id( handle, id ))) break;
+                memcpy( info->ObjectId, id, sizeof(id) );
+            }
+#endif
             size = sizeof(*info);
         }
         else status = STATUS_BUFFER_TOO_SMALL;
