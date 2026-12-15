@@ -120,7 +120,7 @@ for source, name in ((wine_source / 'COPYING.LIB', 'Wine-LGPL-2.1.txt'),
 files = sorted(path for path in stage.rglob('*') if path.is_file() and
                path.suffix != '.log' and path.name != 'build-manifest.json')
 manifest = {
-    'box64': '2f130fab1d6e1a4ee8a71dc60cfdfcc839ad192a',
+    'box64': '76a690cf67ccdfd45900751873d972954001b12c',
     'wine': subprocess.check_output(['git', '-C', str(wine_source), 'rev-parse', 'HEAD'], text=True).strip(),
     'features': {'amd64': True, 'dynarec': enabled('WINE_NX_BOX64_DYNAREC'),
                  'vulkan': args.vulkan, 'dxvk': args.dxvk, 'vkd3d': args.vkd3d,

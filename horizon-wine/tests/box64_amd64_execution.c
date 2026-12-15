@@ -584,8 +584,9 @@ static void test_high_invalidation( struct fixture *fixture )
 extern uint64_t wine_nx_box64_dynarec_bytes;
 
 /* A call into native code leaves the engine, which comes back at the return
- * site. That site must be an entry point of the block made for the call, or
- * the rest of the block is translated again for every such call. */
+ * site, where no block starts. The one made for it must end at the next call:
+ * were it to run on to the end of the function, the rest would be translated
+ * again for every such call, and the code would grow with their square. */
 static void test_native_return_sites( struct fixture *fixture )
 {
     unsigned char code[512], *cursor = code;
@@ -616,7 +617,9 @@ static void test_native_return_sites( struct fixture *fixture )
     }
     assert( context.Rip == NATIVE && context.Rbx == calls );
     all = wine_nx_box64_dynarec_bytes - before;
-    assert( all < 2 * first + 4096 );
+    printf( "Native return sites: %llu bytes of code for the calls, %llu with their return sites\n",
+            (unsigned long long)first, (unsigned long long)all );
+    assert( all - first < calls * 512 );
 }
 #endif
 
@@ -625,6 +628,7 @@ int main(void)
     struct fixture fixture = {0};
     struct sigaction action = {.sa_sigaction = operand_fault_handler, .sa_flags = SA_SIGINFO};
 
+    setvbuf( stdout, NULL, _IOLBF, 0 );  /* what was printed survives a failed assert */
     sigemptyset( &action.sa_mask );
     assert( !sigaction( SIGSEGV, &action, NULL ) );
     assert( !sigaction( SIGBUS, &action, NULL ) );

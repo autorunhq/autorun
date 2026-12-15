@@ -1,4 +1,4 @@
-# Box64 v0.4.4 execution core only. No ELF loader, Linux syscalls, or wrappers.
+# Box64 v0.4.5-2 execution core only. No ELF loader, Linux syscalls, or wrappers.
 #
 #   wine_nx_add_box64_core(<target> [DYNAREC])
 #
@@ -22,7 +22,7 @@ function(wine_nx_add_box64_core target)
     set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../vendor/box64")
     execute_process(COMMAND git -C "${root}" rev-parse HEAD
         OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE result)
-    if(NOT result EQUAL 0 OR NOT revision STREQUAL "2f130fab1d6e1a4ee8a71dc60cfdfcc839ad192a")
+    if(NOT result EQUAL 0 OR NOT revision STREQUAL "76a690cf67ccdfd45900751873d972954001b12c")
         message(FATAL_ERROR "Run horizon-wine/tools/bootstrap-box64-core.sh first")
     endif()
     execute_process(COMMAND git -C "${root}" status --porcelain
@@ -128,9 +128,17 @@ function(wine_nx_add_box64_core target)
     list(REMOVE_ITEM dynarec_sources "${root}/src/dynarec/dynablock.c")
     file(READ "${root}/src/dynarec/dynablock.c" dynablock_source)
     wine_nx_box64_patch(dynablock_source
-        "        //if (db->always_test) SchedYield(); // just calm down...\n        uint32_t hash = X31_hash_code((void*)db->x64_readaddr, db->x64_size);"
-        "        //if (db->always_test) SchedYield(); // just calm down...\n        extern unsigned int wine_nx_box64_block_tests;\n        __atomic_add_fetch(&wine_nx_box64_block_tests, 1, __ATOMIC_RELAXED);\n        uint32_t hash = X31_hash_code((void*)db->x64_readaddr, db->x64_size);"
+        "        //if (db->always_test) SchedYield(); // just calm down...\n"
+        "        //if (db->always_test) SchedYield(); // just calm down...\n        extern unsigned int wine_nx_box64_block_tests;\n        __atomic_add_fetch(&wine_nx_box64_block_tests, 1, __ATOMIC_RELAXED);\n"
         "count block validations")
+    # Box64 holds back the last 256 blocks it dropped, for a thread that may still
+    # be in one. With CALLRET=3 a block's own count says so, and FreeDynarecMap's
+    # quarantine covers the instructions around the count; the queue would only
+    # keep the room a purge is there to find.
+    wine_nx_box64_patch(dynablock_source
+        "static void QueueZombieDynablock(dynablock_t* db)\n{\n"
+        "static void QueueZombieDynablock(dynablock_t* db)\n{\n    if (BOX64ENV(dynarec_callret) >= 3) {\n        if (native_lock_get_d(&db->in_used) > 0)\n            QueueOrphanDynablock(db);\n        else {\n            FreeDynablockGdbJIT(db);\n            FreeDynarecMap((uintptr_t)db->actual_block);\n        }\n        return;\n    }\n"
+        "give a dropped block's room back by its use count")
     # CALLRET marks a block's return sites ARCH_UDF when the block may have
     # changed and ARCH_NOP once it is checked, in place: through the writable
     # alias, since block pointers are executable-alias addresses. Marking a
@@ -177,7 +185,7 @@ function(wine_nx_add_box64_core target)
         "void* LinkNext(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)\n{\n    int is32bits = (R_CS == 0x23);"
         "void* LinkNext(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)\n{\n    extern int wine_nx_box64_link_stop_at(x64emu_t*, uintptr_t);\n    if(wine_nx_box64_link_stop_at(emu, addr)) return native_epilog;\n    int is32bits = (R_CS == 0x23);"
         "end AMD64 runs before linking native targets")
-    wine_nx_box64_patch(dispatch_source "                } else\n                    native_prolog(emu, jblock);"
+    wine_nx_box64_patch(dispatch_source "                } else {\n                    native_prolog(emu, jblock);\n                }"
         "                } else {\n                    extern unsigned long long wine_nx_box64_native_entries;\n                    __atomic_add_fetch(&wine_nx_box64_native_entries, 1, __ATOMIC_RELAXED);\n                    native_prolog(emu, jblock);\n                }" "count native dispatch entries")
     set(dispatch_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec.c")
     file(WRITE "${dispatch_generated}" "${dispatch_source}")
@@ -189,7 +197,7 @@ function(wine_nx_add_box64_core target)
     list(REMOVE_ITEM arm64_sources "${root}/src/dynarec/arm64/dynarec_arm64_arch.c")
     file(READ "${root}/src/dynarec/arm64/dynarec_arm64_arch.c" arch_source)
     wine_nx_box64_patch(arch_source
-        "void adjust_arch(dynablock_t* db, x64emu_t* emu, ucontext_t* p, uintptr_t x64pc)"
+        "void adjust_arch(dynablock_t* db, x64emu_t* emu, arm_signal_context_t* p, uintptr_t x64pc)"
         "void wine_nx_box64_adjust_arch(dynablock_t* db, x64emu_t* emu, uint32_t pstate, const __uint128_t* vregs, uintptr_t x64pc)"
         "recover register caches from a native exception context")
     wine_nx_box64_patch(arch_source [=[    struct fpsimd_context *fpsimd = NULL;
@@ -203,10 +211,10 @@ function(wine_nx_add_box64_core target)
                 ff = (struct _aarch64_ctx*)((uintptr_t)ff + ff->size);
         }
     }
-]=] "" "use the supplied SIMD registers")
-    string(REPLACE "p->uc_mcontext.pstate" "pstate" arch_source "${arch_source}")
-    string(REPLACE "fpsimd->vregs" "vregs" arch_source "${arch_source}")
-    string(REPLACE "fpsimd" "vregs" arch_source "${arch_source}")
+]=] "    const struct { const __uint128_t* vregs; } native_simd = { vregs }, *fpsimd = &native_simd;\n"
+        "use the supplied SIMD registers")
+    wine_nx_box64_patch(arch_source "#define PSTATE(p)   ((p)->uc_mcontext.pstate)"
+        "#define PSTATE(p)   (pstate)" "use the supplied flags")
     set(arch_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-arch.c")
     file(WRITE "${arch_generated}" "${arch_source}")
     list(APPEND arm64_sources "${arch_generated}")
@@ -240,9 +248,15 @@ function(wine_nx_add_box64_core target)
     list(REMOVE_ITEM pass_sources "${root}/src/dynarec/arm64/dynarec_arm64_helper.c")
     file(READ "${root}/src/dynarec/arm64/dynarec_arm64_helper.c" helper_source)
     wine_nx_box64_patch(helper_source
-        "    #ifdef _WIN32\n    LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
-        "    #if defined(_WIN32) || defined(WINE_NX_BOX64_X18_TLS)\n    LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
+        "    #ifdef _WIN32\n    LDRx_U12(xTEB, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
+        "    #if defined(_WIN32) || defined(WINE_NX_BOX64_X18_TLS)\n    LDRx_U12(xTEB, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
         "restore host TLS for helper calls")
+    # A purge takes the blocks no thread has entered for a while, so a block that
+    # counts the threads inside it (CALLRET=3) also notes when one entered, in the
+    # gap after the count (block_tick in wow64_box64_dynarec.c).
+    wine_nx_box64_patch(helper_source "    MESSAGE(LOG_INFO, \"-------- doEnter\\n\");"
+        "    extern uint32_t wine_nx_box64_tick;\n    MOV64x(s2, (uintptr_t)&wine_nx_box64_tick);\n    LDRw_U12(s2, s2, 0);\n    STRw_U12(s2, s1, 4);\n    MESSAGE(LOG_INFO, \"-------- doEnter\\n\");"
+        "note when a block was entered")
     set(helper_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec_arm64_helper.c")
     file(WRITE "${helper_generated}" "${helper_source}")
     list(APPEND pass_sources "${helper_generated}")
@@ -255,10 +269,24 @@ function(wine_nx_add_box64_core target)
     file(READ "${root}/src/dynarec/arm64/dynarec_arm64_00.c" opcodes_source)
     set(callret_depth_guard
         "                        ADDx_U12(x3, xSP, 0);\n                        SUBx_REG(x3, xSavedSP, x3);\n                        LSRx(x3, x3, 16);\n                        CBZx(x3, 2*4);\n                        SUBx_U12(xSP, xSavedSP, 16);\n")
-    wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, x2, xSP, -16);"
-        "${callret_depth_guard}                        STPx_S7_preindex(x4, x2, xSP, -16);" "bound CALL return pairs")
-    wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, xRIP, xSP, -16);"
-        "${callret_depth_guard}                        STPx_S7_preindex(x4, xRIP, xSP, -16);" "bound CALL Ed return pairs")
+    wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, x2, xCallRetSP, -16);"
+        "${callret_depth_guard}                        STPx_S7_preindex(x4, x2, xCallRetSP, -16);" "bound CALL return pairs")
+    wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, xRIP, xCallRetSP, -16);"
+        "${callret_depth_guard}                        STPx_S7_preindex(x4, xRIP, xCallRetSP, -16);" "bound CALL Ed return pairs")
+    # The engine leaves translated code for every system call and native call, and
+    # the native return pairs with it, so each RET on the way back misses and
+    # enters its caller in the middle: at a return site, which is no block's start.
+    # A block made for one ends at the next call instead of running on through the
+    # function, or every call in it would have the rest translated again.
+    string(PREPEND opcodes_source "#include <stdint.h>\nint wine_nx_box64_return_site(uintptr_t start);\n")
+    wine_nx_box64_patch(opcodes_source
+        "                        *ok = 0;\n                        *need_epilog = 0;\n                    }\n                    if(rex.is32bits)\n                        j64 = (uint32_t)(addr+i32);"
+        "                        *ok = 0;\n                        *need_epilog = 0;\n                    }\n                    if(wine_nx_box64_return_site(dyn->start)) {\n                        *ok = 0;\n                        *need_epilog = 0;\n                    }\n                    if(rex.is32bits)\n                        j64 = (uint32_t)(addr+i32);"
+        "end a return site's block at its next CALL")
+    wine_nx_box64_patch(opcodes_source
+        "                    GETEDz(0);\n                    if (BOX64DRENV(dynarec_callret) && BOX64DRENV(dynarec_bigblock) > 1) {"
+        "                    GETEDz(0);\n                    if (BOX64DRENV(dynarec_callret) && BOX64DRENV(dynarec_bigblock) > 1 && !wine_nx_box64_return_site(dyn->start)) {"
+        "end a return site's block at its next CALL Ed")
     set(opcodes_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec_arm64_00.c")
     file(WRITE "${opcodes_generated}" "${opcodes_source}")
     list(APPEND pass_sources "${opcodes_generated}")
@@ -283,9 +311,14 @@ function(wine_nx_add_box64_core target)
         "static int static_alive[MAX_INSTS+2];\nstatic void recurse_mark_alive(dynarec_native_t* dyn, int i)\n{\n    int top = 0;\n    if(dyn->insts[i].x64.alive)\n        return;\n    dyn->insts[i].x64.alive = 1;\n    static_alive[top++] = i;\n    while(top) {\n        i = static_alive[--top];\n        if(dyn->insts[i].x64.jmp && dyn->insts[i].x64.jmp_insts!=-1) {\n            int jmpto = dyn->insts[i].x64.jmp_insts;\n            if(!dyn->insts[jmpto].x64.alive) {\n                dyn->insts[jmpto].x64.alive = 1;\n                static_alive[top++] = jmpto;\n            }\n        }\n        if(i<dyn->size-1 && dyn->insts[i].x64.has_next && !dyn->insts[i+1].x64.alive) {\n            dyn->insts[i+1].x64.alive = 1;\n            static_alive[top++] = i+1;\n        }\n    }\n}"
         "walk alive marks without recursion")
     wine_nx_box64_patch(native_source
-        "    uint32_t prot = getProtection_fast(addr);"
-        "    extern int wine_nx_box64_translate_allowed(uintptr_t);\n    if(!is32bits && !wine_nx_box64_translate_allowed(addr)) return NULL;\n    uint32_t prot = getProtection_fast(addr);"
+        "    uint32_t prot = getProtection_fast(addr);\n#ifndef _WIN32"
+        "    extern int wine_nx_box64_translate_allowed(uintptr_t);\n    if(!is32bits && !wine_nx_box64_translate_allowed(addr)) return NULL;\n    uint32_t prot = getProtection_fast(addr);\n#ifndef _WIN32"
         "refuse AMD64 blocks beginning with unsupported vector prefixes")
+    # A CALL's target is looked at for the flags it needs. A native one is ARM64 code.
+    wine_nx_box64_patch(native_source
+        "    if (!peek_flags_readable(addr))\n        return 1;"
+        "    extern int wine_nx_box64_translate_allowed(uintptr_t);\n    if (!is32bits && !wine_nx_box64_translate_allowed(addr))\n        return 1;\n    if (!peek_flags_readable(addr))\n        return 1;"
+        "do not look for x86 flags in native code")
     wine_nx_box64_patch(native_source "void ClearCache(void* start, size_t len)\n{\n#if defined(ARM64)"
         "${split_map_decl}void ClearCache(void* start, size_t len)\n{\n    DynarecMapClearCache(start, len);\n#if 0"
         "dynarec_native.c ClearCache")

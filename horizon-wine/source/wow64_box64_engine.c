@@ -144,6 +144,9 @@ int box64_wine = 1;
 int box64_is32bits = 1;
 int box64_unittest_mode;
 uint8_t box64_rdtsc_shift;
+/* No hardware breakpoints, whose debug registers are the Linux ptrace's. */
+int isAddressHB_EXE( uintptr_t addr ) { (void)addr; return 0; }
+void markSingleStep(void) {}
 
 /* The address the last guest access violation was about and how it was
  * accessed -- 0 read, 1 write, 8 execute, as EXCEPTION_RECORD's

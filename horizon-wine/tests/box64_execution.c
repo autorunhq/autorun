@@ -413,6 +413,7 @@ int main(void)
     assert( !sigaction( SIGBUS, &action, &previous_bus ) );
 #endif
 #ifdef WINE_NX_BOX64_DYNAREC
+    setvbuf( stdout, NULL, _IOLBF, 0 );  /* what was printed survives a failed assert */
     puts( "BUILD nx-dynarec-2 (host timer)" );
 #endif
     memory = allocate_guest();
