@@ -3168,7 +3168,6 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         {
             create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             swapchain->nx_loupe_usable = TRUE;
-            wine_nx_loupe_drawable_add( 1 );
         }
     }
 #endif
@@ -3226,6 +3225,10 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     if (lsfg)
         swapchain->lsfg = wine_nx_lsfg_create( instance->host.instance, physical_device->host.physical_device,
                                              device->host.device, host_swapchain, &create_info_host );
+#endif
+#ifdef __SWITCH__
+    /* Counted once nothing can fail any more; win32u_vkDestroySwapchainKHR takes it back. */
+    if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( 1 );
 #endif
     *ret = swapchain->obj.client.swapchain;
     return VK_SUCCESS;

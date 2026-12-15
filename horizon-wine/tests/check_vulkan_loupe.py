@@ -447,6 +447,12 @@ code = ''.join(block(marker) for marker in (
     'static void nx_loupe_release(', 'static void nx_loupe_free(', 'static uint32_t nx_loupe_memory_type(',
     'static VkImageMemoryBarrier nx_loupe_barrier(', 'static BOOL nx_loupe_prepare(',
     'static int nx_loupe_region(', 'static int nx_loupe_regions(', 'static void nx_loupe_present('))
+# Only a swapchain that was made counts as one to draw the magnifier on: a count
+# left by one that failed would hold touches back for a magnifier nobody sees.
+create = block('static VkResult win32u_vkCreateSwapchainKHR(')
+counted = create.index('wine_nx_loupe_drawable_add( 1 );')
+assert create.index('p_vkCreateSwapchainKHR(') < counted and 'return res;' not in create[counted:]
+assert 'wine_nx_loupe_drawable_add( -1 );' in block('void win32u_vkDestroySwapchainKHR(')
 defines = ''.join(line + '\n' for line in source.splitlines() if line.startswith('#define NX_LOUPE_'))
 with tempfile.TemporaryDirectory(prefix='vulkan-loupe-') as directory:
     directory = Path(directory)
