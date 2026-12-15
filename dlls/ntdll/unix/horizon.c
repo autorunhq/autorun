@@ -3375,7 +3375,8 @@ struct horizon_server_object
     unsigned int pipe_flags;
     unsigned int dir_enum_index;
     int dir_queried;                /* a directory query has run on this handle */
-    char *dir_mask;
+    WCHAR *dir_mask;                /* as the program gave it, for the whole scan */
+    unsigned int dir_mask_size;     /* in bytes */
     char **dir_names;               /* the listing this scan reads, without "." and ".." */
     unsigned int dir_count;
     int sock_nonblocking;
@@ -5869,17 +5870,20 @@ done:
     return status;
 }
 
+/* Names on the card are UTF-8. */
 static unsigned int horizon_server_utf16_name_len( const char *name )
 {
-    return name ? strlen( name ) * sizeof(unsigned short) : 0;
+    DWORD size = 0;
+
+    if (name) RtlUTF8ToUnicodeN( NULL, 0, &size, name, strlen( name ) );
+    return size;
 }
 
 static void horizon_server_write_utf16_name( unsigned char *dst, const char *name )
 {
-    unsigned short *wide = (unsigned short *)dst;
+    DWORD size;
 
-    for (; name && *name; name++, wide++)
-        *wide = (unsigned char)*name;
+    if (name) RtlUTF8ToUnicodeN( (WCHAR *)dst, horizon_server_utf16_name_len( name ), &size, name, strlen( name ) );
 }
 
 static unsigned int horizon_server_file_open_flags( const struct horizon_create_file_request *request,
@@ -12463,62 +12467,19 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
-static char horizon_server_ascii_lower( char ch )
-{
-    return (ch >= 'A' && ch <= 'Z') ? ch + 'a' - 'A' : ch;
-}
+extern int horizon_directory_name_matches( const WCHAR *name, unsigned int length,
+                                           const WCHAR *mask, unsigned int mask_size );
 
-static int horizon_server_wildcard_match_tail( const char *mask, const char *name )
+/* Whether a scan's mask takes a name. */
+static int horizon_server_dir_name_matches( const struct horizon_server_object *object, const char *name )
 {
-    while (*mask)
-    {
-        if (*mask == '*' || *mask == '<')
-        {
-            while (*mask == '*' || *mask == '<') mask++;
-            if (!*mask) return 1;
-            while (*name)
-            {
-                if (horizon_server_wildcard_match_tail( mask, name )) return 1;
-                name++;
-            }
-            return horizon_server_wildcard_match_tail( mask, name );
-        }
-        if (*mask == '?' || *mask == '>' || *mask == '"')
-        {
-            if (!*name) return 0;
-            mask++;
-            name++;
-            continue;
-        }
-        if (horizon_server_ascii_lower( *mask ) != horizon_server_ascii_lower( *name )) return 0;
-        mask++;
-        name++;
-    }
-    return !*name;
-}
+    WCHAR wide_name[256];  /* more than a name on the card can have */
+    DWORD size;
 
-static int horizon_server_wildcard_match( const char *mask, const char *name )
-{
-    if (!mask || !mask[0]) return 1;
-    if (!strcmp( mask, "*" ) || !strcmp( mask, "*.*" )) return 1;
-    return horizon_server_wildcard_match_tail( mask, name );
-}
-
-static char *horizon_server_dir_mask_from_utf16( const unsigned char *data, unsigned int data_size )
-{
-    unsigned int i, len = data_size / sizeof(unsigned short);
-    char *mask;
-
-    if (!data_size) return NULL;
-    if (data_size & 1) return NULL;
-    if (!(mask = malloc( len + 1 ))) return NULL;
-    for (i = 0; i < len; i++)
-    {
-        unsigned int ch = data[i * 2] | (data[i * 2 + 1] << 8);
-        mask[i] = ch < 0x80 ? ch : '?';
-    }
-    mask[len] = 0;
-    return mask;
+    if (!object->dir_mask || (object->dir_mask_size == sizeof(WCHAR) && object->dir_mask[0] == '*')) return 1;
+    if (RtlUTF8ToUnicodeN( wide_name, sizeof(wide_name), &size, name, strlen( name ) ) == STATUS_BUFFER_TOO_SMALL)
+        return 0;
+    return horizon_directory_name_matches( wide_name, size / sizeof(WCHAR), object->dir_mask, object->dir_mask_size );
 }
 
 /* A card is formatted FAT, which has nowhere to keep a file's resource fork, so
@@ -12610,21 +12571,18 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     char trace_name[256] = "<none>";
     char trace_mask[128] = "<all>";
     unsigned int trace_index = 0;
-    char *new_mask = NULL;
+    WCHAR *new_mask = NULL;
     unsigned int raw_index = 0;
-    int mask_changed = 0;
     int ret;
 
     memset( &reply, 0, sizeof(reply) );
 
     if (data_size)
     {
-        if (data_size & 1) reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
-        else if (!(new_mask = horizon_server_dir_mask_from_utf16( data, data_size )))
-            reply.header.error = HORIZON_STATUS_NO_MEMORY;
-        else mask_changed = 1;
+        if ((data_size & 1) || data_size > USHRT_MAX) reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
+        else if (!(new_mask = malloc( data_size ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
+        else memcpy( new_mask, data, data_size );
     }
-    else if (request->restart_scan) mask_changed = 1;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!reply.header.error)
@@ -12640,10 +12598,12 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     if (!reply.header.error)
     {
         if (request->restart_scan) object->dir_enum_index = 0;
-        if (mask_changed)
+        /* The first query's mask stays for the scan; one that starts it again can bring another. */
+        if (new_mask && (!object->dir_queried || request->restart_scan))
         {
             free( object->dir_mask );
             object->dir_mask = new_mask;
+            object->dir_mask_size = data_size;
             new_mask = NULL;
         }
 
@@ -12666,7 +12626,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         }
 
         raw_index++;
-        if (!horizon_server_wildcard_match( object->dir_mask, name )) continue;
+        if (!horizon_server_dir_name_matches( object, name )) continue;
 
         name_len = horizon_server_utf16_name_len( name );
         entry_size = (sizeof(dir_entry) + name_len + 3) & ~3;
@@ -12696,7 +12656,13 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     {
         object->dir_queried = 1;
         trace_index = object->dir_enum_index;
-        if (object->dir_mask) snprintf( trace_mask, sizeof(trace_mask), "%s", object->dir_mask );
+        if (object->dir_mask)
+        {
+            DWORD size = 0;
+
+            RtlUnicodeToUTF8N( trace_mask, sizeof(trace_mask) - 1, &size, object->dir_mask, object->dir_mask_size );
+            trace_mask[size] = 0;
+        }
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_trace( "[HZDIR] query handle=%08x restart=%u mask=%s name=%s idx=%u err=%08x\n",

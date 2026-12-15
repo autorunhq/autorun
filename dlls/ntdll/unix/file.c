@@ -3024,6 +3024,31 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
 
 #ifdef __SWITCH__
 
+/* The 8.3 name Wine makes up for a name that is not one, or none. */
+static unsigned int horizon_directory_short_name( const WCHAR *name, unsigned int length, WCHAR short_name[13] )
+{
+    unsigned int short_length = 0;
+
+    if (length && !is_legal_8dot3_name( name, length )) short_length = hash_short_file_name( name, length, short_name );
+    short_name[short_length] = 0;
+    wcsupr( short_name );
+    return short_length;
+}
+
+int horizon_directory_name_matches( const WCHAR *name, unsigned int length, const WCHAR *mask, unsigned int mask_size );
+
+/* append_entry's test of a name against a mask, for the Horizon server's listings. */
+int horizon_directory_name_matches( const WCHAR *name, unsigned int length, const WCHAR *mask, unsigned int mask_size )
+{
+    UNICODE_STRING mask_str = { mask_size, mask_size, (WCHAR *)mask };
+    unsigned int short_length;
+    WCHAR short_name[13];
+
+    if (match_filename( name, length, &mask_str )) return TRUE;
+    short_length = horizon_directory_short_name( name, length, short_name );
+    return short_length && match_filename( short_name, short_length, &mask_str );
+}
+
 static char *horizon_dir_entry_unix_name( const char *dir, const WCHAR *name, unsigned int name_chars )
 {
     char *utf8, *path;
@@ -3044,7 +3069,7 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
                                               FILE_INFORMATION_CLASS info_class, BOOLEAN restart_scan,
                                               const UNICODE_STRING *mask )
 {
-    static const WCHAR empty_name[1];
+    WCHAR short_name[13];
     const ULONG entry_size = sizeof(struct directory_file_entry) + (MAX_DIR_ENTRY_LEN + 1) * sizeof(WCHAR);
     union file_directory_info *last_info = NULL;
     struct directory_file_entry *entry;
@@ -3094,7 +3119,8 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
 
         memset( &data, 0, sizeof(data) );
         names.long_name = long_name;
-        names.short_name = empty_name;
+        horizon_directory_short_name( long_name, name_chars, short_name );
+        names.short_name = short_name;
         names.unix_name = unix_name;
         data.names = &names;
         data.size = data.count = 1;
