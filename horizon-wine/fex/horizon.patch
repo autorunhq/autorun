@@ -229,7 +229,7 @@ index 9340b62..29b3cc4 100644
    if (Config.BlockJITNaming() || Config.GlobalJITNaming() || Config.LibraryJITNaming()) {
      // Only initialize symbols file if enabled. Ensures we don't pollute /tmp with empty files.
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 1fb812a..68fbd10 100644
+index 1fb812a..f4e6a06 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -182,18 +182,26 @@ void Dispatcher::EmitDispatcher() {
@@ -269,11 +269,38 @@ index 1fb812a..68fbd10 100644
  
        // Shift the offset by the size of the block cache entry
        add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+@@ -222,11 +230,14 @@ void Dispatcher::EmitDispatcher() {
+       // If we've made it here then we have a real compiled block
+       {
+         // update L1 cache
+-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+         // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+         // L1Mask is pre-shifted.
+-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        eor(ARMEmitter::Size::i64Bit, TMP1, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSL,
++            FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++        ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+         add(TMP1, TMP1, TMP2);
+ 
+         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 94e4ac5..d718cae 100644
+index 94e4ac5..8938960 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
-@@ -114,6 +114,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+@@ -70,7 +70,8 @@ static uint32_t MapVEXToReg(uint8_t vvvv, bool HasXMM) {
+ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
+   : Thread {Thread}
+   , CTX {static_cast<FEXCore::Context::ContextImpl*>(Thread->CTX)}
+-  , PoolObject {CTX->FrontendAllocator, sizeof(FEXCore::X86Tables::DecodedInst) * DefaultDecodedBufferSize} {
++  , DecodedBufferSize {DecodedBufferSizeForBlock(CTX->Config.MaxInstPerBlock)}
++  , PoolObject {CTX->FrontendAllocator, sizeof(FEXCore::X86Tables::DecodedInst) * DecodedBufferSize} {
+ 
+   FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
+   if (ReducedPrecision) {
+@@ -114,6 +115,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
      ExecutableRangeBase = RangeInfo.Base;
      ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
      ExecutableRangeWritable = RangeInfo.Writable;
@@ -281,7 +308,7 @@ index 94e4ac5..d718cae 100644
  
      if (RangeInfo.Size == 0) {
        // Return the number of bytes that couldn't be decoded.
-@@ -1356,6 +1357,9 @@ void Decoder::AddBranchTarget(uint64_t Target) {
+@@ -1356,6 +1358,9 @@ void Decoder::AddBranchTarget(uint64_t Target) {
            .NumInstructions = BlockIt->NumInstructions - SplitIdx,
            .DecodedInstructions = BlockIt->DecodedInstructions + SplitIdx,
            .BlockStatus = BlockIt->BlockStatus,
@@ -291,7 +318,7 @@ index 94e4ac5..d718cae 100644
          };
  
          if (BlockIt->DataMasks.size()) {
-@@ -1653,6 +1657,17 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+@@ -1653,6 +1658,17 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
        }
        uint64_t OpEndAddress = OpAddress + DecodeInst->InstSize;
  
@@ -309,7 +336,7 @@ index 94e4ac5..d718cae 100644
        DecodedMinAddress = std::min(DecodedMinAddress, OpAddress);
        DecodedMaxAddress = std::max(DecodedMaxAddress, OpEndAddress);
  
-@@ -1668,7 +1683,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+@@ -1668,7 +1684,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
        BlockIt->Size += DecodeInst->InstSize;
  
        // if we weren't provided relocations (guest JIT), try to detect what we can
@@ -318,11 +345,34 @@ index 94e4ac5..d718cae 100644
          DetectDataMasks(OpAddress, *BlockIt);
        }
  
+@@ -1711,7 +1727,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+       }
+ 
+       // Check if we need to end the entire multiblock
+-      FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DefaultDecodedBufferSize || TotalInstructions >= MaxInst;
++      FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DecodedBufferSize || TotalInstructions >= MaxInst;
+       if (FinalInstruction) {
+         break;
+       }
 diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
-index ade14bc..cbcdd38 100644
+index ade14bc..3a83e9c 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.h
 +++ b/FEXCore/Source/Interface/Core/Frontend.h
-@@ -158,6 +158,7 @@ private:
+@@ -138,6 +138,13 @@ private:
+   void DecodeREXIfValid(int8_t ExpectedOffset = -1);
+ 
+   static constexpr size_t DefaultDecodedBufferSize = 0x10000;
++
++  static size_t DecodedBufferSizeForBlock(uint64_t MaxInst) {
++    const uint64_t Wanted = MaxInst + 64;
++    return Wanted < 256 ? 256 : Wanted > DefaultDecodedBufferSize ? DefaultDecodedBufferSize : Wanted;
++  }
++
++  size_t DecodedBufferSize {DefaultDecodedBufferSize};
+   FEXCore::X86Tables::DecodedInst* DecodedBuffer {};
+   Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
+   size_t DecodedSize {};
+@@ -158,6 +165,7 @@ private:
    uint64_t ExecutableRangeBase {};
    uint64_t ExecutableRangeEnd {};
    bool ExecutableRangeWritable {};
@@ -346,11 +396,111 @@ index 7d553cd..d79b1ad 100644
    }
  }
  
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index 014a8c6..5aa29c9 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -83,6 +83,7 @@ DEF_OP(CASPair) {
+     // Might have hit the case where ldaxr was hit but stlxr wasn't
+     clrex();
+     (void)Bind(&LoopExpected);
++    dmb(ARMEmitter::BarrierScope::ISH);
+ 
+     // Restore
+     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+@@ -135,6 +136,7 @@ DEF_OP(CAS) {
+     // Might have hit the case where ldaxr was hit but stlxr wasn't
+     clrex();
+     (void)Bind(&LoopExpected);
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
+@@ -164,6 +166,7 @@ DEF_OP(AtomicSwap) {
+     stlxr(SubEmitSize, TMP4, Src, MemSrc);
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     ubfm(EmitSize, GetReg(Node), TMP2, 0, IR::OpSizeAsBits(OpSize) - 1);
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
+@@ -185,6 +188,7 @@ DEF_OP(AtomicFetchAdd) {
+     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
+@@ -207,6 +211,7 @@ DEF_OP(AtomicFetchSub) {
+     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
+@@ -229,6 +234,7 @@ DEF_OP(AtomicFetchAnd) {
+     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
+@@ -250,6 +256,7 @@ DEF_OP(AtomicFetchCLR) {
+     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
+@@ -271,6 +278,7 @@ DEF_OP(AtomicFetchOr) {
+     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
+@@ -292,6 +300,7 @@ DEF_OP(AtomicFetchXor) {
+     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
+@@ -321,6 +330,7 @@ DEF_OP(AtomicFetchNeg) {
+     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
++    dmb(ARMEmitter::BarrierScope::ISH);
+   }
+ }
+ 
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index ae3ed51..559b025 100644
+index ae3ed51..c969211 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-@@ -250,6 +250,43 @@ DEF_OP(CondJump) {
+@@ -203,11 +203,13 @@ DEF_OP(ExitFunction) {
+     }
+ 
+     // L1 Cache
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+     // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+     // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    eor(ARMEmitter::Size::i64Bit, TMP1, RipReg, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+     add(TMP1, TMP1, TMP2);
+ 
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+@@ -250,6 +252,43 @@ DEF_OP(CondJump) {
  
    auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
  
@@ -395,7 +545,7 @@ index ae3ed51..559b025 100644
      b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
    } else {
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index fa9c8c8..d6f14d7 100644
+index fa9c8c8..91802ff 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -520,7 +520,7 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record,
@@ -460,7 +610,17 @@ index fa9c8c8..d6f14d7 100644
        continue;
      }
    }
-@@ -1133,10 +1144,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -879,6 +890,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   default: LOGMAN_MSG_A_FMT("Unhandled Arm64 restart condition!");
+   }
+ 
++  DebugData->GuestOpcodes.clear();
++  DebugData->Subblocks.clear();
++
+   uint32_t SSACount = IR->GetSSACount();
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+@@ -1133,10 +1147,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
        EntryPoint.second += Delta;
      }
      CodeBegin += Delta;
@@ -473,7 +633,7 @@ index fa9c8c8..d6f14d7 100644
    }
  
    TempCodeBufferAllocator.DelayedDisownBuffer();
-@@ -1181,13 +1192,13 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+@@ -1181,13 +1195,13 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
    auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
  
    uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
@@ -513,7 +673,7 @@ index 0b23030..46f51d7 100644
    // TODO: Rename this member to avoid confusion with code caching
    CachedCodePages.clear();
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index 391d485..eed4d88 100644
+index 391d485..bf26e86 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -1,5 +1,8 @@
@@ -525,6 +685,15 @@ index 391d485..eed4d88 100644
  #include "Interface/Context/Context.h"
  #include <FEXCore/Utils/LogManager.h>
  #include <FEXCore/Utils/SHMStats.h>
+@@ -178,7 +181,7 @@ public:
+ 
+   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     // Try L1, no lock needed
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Slot(Address)];
+     if (L1Entry.GuestCode == Address) {
+       return L1Entry.HostCode;
+     }
 @@ -193,7 +196,7 @@ public:
  
        if (!DisableL2Cache()) {
@@ -534,7 +703,26 @@ index 391d485..eed4d88 100644
          const auto PageOffset = Address & (0x0FFF);
  
          const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
-@@ -320,12 +323,11 @@ public:
+@@ -235,6 +238,9 @@ public:
+     // If host pointer was found in L2 or L3, then add it to the counter.
+     // Keeping track not L1 misses, but specifically L2/L3 hits.
+     ++L2L3CacheHits;
++    if ((L2L3CacheHits & 63) != 0) {
++      return;
++    }
+ 
+     const auto CurrentTime = std::chrono::system_clock::now();
+     const auto Period = CurrentTime - LastPeriod;
+@@ -310,7 +316,7 @@ public:
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+     // Do L1
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Slot(Address)];
+     if (L1Entry.GuestCode == Address) {
+       L1Entry.GuestCode = 0;
+       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+@@ -320,12 +326,11 @@ public:
  
      if (!DisableL2Cache()) {
        // Do full map
@@ -549,7 +737,17 @@ index 391d485..eed4d88 100644
        if (!LocalPagePointer) {
          // Page for this code didn't even exist, nothing to do
          return;
-@@ -389,6 +391,16 @@ public:
+@@ -370,6 +375,9 @@ public:
+   uintptr_t GetScaledL1PointerMask() const {
+     return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry));
+   }
++  uint64_t L1Slot(uint64_t Address) const {
++    return (Address ^ (Address >> 4)) & L1PointerMask;
++  }
+   uintptr_t GetPagePointer() const {
+     return PagePointer;
+   }
+@@ -389,8 +397,18 @@ public:
    }
  
  private:
@@ -564,9 +762,12 @@ index 391d485..eed4d88 100644
 +  }
 +
    void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
-     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Slot(GuestAddress)];
      L1Entry.GuestCode = GuestAddress;
-@@ -406,13 +418,11 @@ private:
+     L1Entry.HostCode = HostCode;
+   }
+@@ -406,13 +424,11 @@ private:
      if (!DisableL2Cache() && !L1Only) {
        // Do ful map
        auto FullAddress = Address;
@@ -582,7 +783,7 @@ index 391d485..eed4d88 100644
        if (!LocalPagePointer) {
          // We don't have a page pointer for this address
          // Allocate one now if we can
-@@ -423,7 +433,7 @@ private:
+@@ -423,7 +439,7 @@ private:
            CacheBlockMapping(FullAddress, Entry, false, lk);
            return;
          }
@@ -591,7 +792,7 @@ index 391d485..eed4d88 100644
          LocalPagePointer = NewPageBacking;
        }
  
-@@ -460,14 +470,20 @@ private:
+@@ -460,14 +476,20 @@ private:
  
    size_t TotalCacheSize;
  
@@ -618,7 +819,7 @@ index 391d485..eed4d88 100644
    size_t AllocateOffset {};
  
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 356fc3b..0d42508 100644
+index 356fc3b..12982a4 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -401,7 +401,26 @@ void OpDispatchBuilder::PUSHSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
@@ -649,6 +850,15 @@ index 356fc3b..0d42508 100644
    StoreResultGPR(Op, Value);
  }
  
+@@ -4750,7 +4769,7 @@ void OpDispatchBuilder::StoreResult(RegClass Class, X86Tables::DecodedOp Op, Ref
+ }
+ 
+ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)
+-  : IREmitter {ctx->OpDispatcherAllocator, ctx->HostFeatures.SupportsTSOImm9 != 0}
++  : IREmitter {ctx->OpDispatcherAllocator, ctx->HostFeatures.SupportsTSOImm9 != 0, ListSizeForBlock(ctx->Config.MaxInstPerBlock)}
+   , CTX {ctx}
+   , Thread {Thread} {
+   if (CTX->HostFeatures.SupportsAVX() && CTX->HostFeatures.SupportsSVE256()) {
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 index eee5023..4b061e5 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
@@ -870,6 +1080,29 @@ index be7de21..3c4b033 100644
    fextl::shared_ptr<CodeBuffer> Latest;
  
    fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.h b/FEXCore/Source/Interface/IR/IREmitter.h
+index 711ab54..b7dd185 100644
+--- a/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -19,8 +19,16 @@ namespace FEXCore::IR {
+ 
+ class IREmitter {
+ public:
+-  IREmitter(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, bool SupportsTSOImm9)
+-    : DualListData {ThreadAllocator, 8 * 1024 * 1024}
++  static constexpr size_t FullListSize = 8 * 1024 * 1024;
++
++  static size_t ListSizeForBlock(uint64_t MaxInst) {
++    constexpr size_t Unit = 1024 * 1024;
++    const size_t Wanted = (FullListSize / 5000 * MaxInst + Unit - 1) / Unit * Unit;
++    return std::clamp(Wanted, Unit, FullListSize);
++  }
++
++  IREmitter(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, bool SupportsTSOImm9, size_t ListSize = FullListSize)
++    : DualListData {ThreadAllocator, ListSize}
+     , SupportsTSOImm9(SupportsTSOImm9) {}
+ 
+   virtual ~IREmitter() = default;
 diff --git a/FEXCore/Source/Utils/AllocatorHooks.cpp b/FEXCore/Source/Utils/AllocatorHooks.cpp
 index 63f84a8..8559e15 100644
 --- a/FEXCore/Source/Utils/AllocatorHooks.cpp
@@ -985,6 +1218,19 @@ index 01e5bb2..a285b46 100644
  
      ClearICache(&PC[-1], 8);
      // Back up one instruction and have another go
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+index 42feabb..a5bf147 100644
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -109,7 +109,7 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
+   ///< Data pointer for exclusive use by the frontend
+   void* FrontendPtr;
+ 
+-  static constexpr size_t CALLRET_STACK_SIZE {0x400000};
++  static constexpr size_t CALLRET_STACK_SIZE {0x80000};
+ 
+   // The low address of the call-ret stack allocation (not including guard pages)
+   void* CallRetStackBase {};
 diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 index 0ba0218..cf6fbda 100644
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
@@ -1652,7 +1898,7 @@ index 0000000..46d7057
 +}
 +}
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 155403d..d3f1e75 100644
+index 155403d..e5c5fd9 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
 @@ -9,6 +9,9 @@
@@ -1689,32 +1935,85 @@ index 155403d..d3f1e75 100644
        XIntervals.Remove(Interval);
        RWXIntervals.Remove(Interval);
      }
-@@ -189,6 +202,9 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
-     std::unique_lock Lock(IntervalsLock);
-     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
-     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+@@ -186,9 +199,17 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+   InvalidateIntervalInternal(SectionBase, SectionSize);
+ 
+   if (Free) {
+-    std::unique_lock Lock(IntervalsLock);
+-    XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+-    RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    {
++      std::unique_lock Lock(IntervalsLock);
++      XIntervals.Remove({SectionBase, SectionBase + SectionSize});
++      RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
 +#ifdef FEX_HORIZON
-+    NativeWriteIntervals.Remove({SectionBase, SectionBase + SectionSize});
++      NativeWriteIntervals.Remove({SectionBase, SectionBase + SectionSize});
++#endif
++    }
++#ifdef FEX_HORIZON
++    ClearHotPages(SectionBase, SectionSize);
 +#endif
    }
  
    return {SectionBase, SectionSize};
-@@ -209,6 +225,9 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
-     std::unique_lock Lock(IntervalsLock);
-     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
-     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+@@ -202,13 +223,30 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+ 
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
++  const auto AlignedEnd = AlignedSize > std::numeric_limits<uint64_t>::max() - AlignedBase ? std::numeric_limits<uint64_t>::max()
++                                                                                           : AlignedBase + AlignedSize;
+ 
+-  InvalidateIntervalInternal(AlignedBase, AlignedSize);
++  const bool MayHoldCode = [&]() {
++    std::shared_lock Lock(IntervalsLock);
++    return XIntervals.Intersect({AlignedBase, AlignedEnd});
++  }();
++
++  if (MayHoldCode) {
++    InvalidateIntervalInternal(AlignedBase, AlignedSize);
++  }
+ 
+   if (Free) {
+-    std::unique_lock Lock(IntervalsLock);
+-    XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+-    RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    {
++      std::unique_lock Lock(IntervalsLock);
++      XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++      RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
 +#ifdef FEX_HORIZON
-+    NativeWriteIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++      NativeWriteIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++#endif
++    }
++#ifdef FEX_HORIZON
++    ClearHotPages(AlignedBase, AlignedSize);
 +#endif
    }
  }
  
-@@ -233,10 +252,14 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+@@ -233,10 +271,31 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
        InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
  
        // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
 +#ifdef FEX_HORIZON
 +      if (!FEXCore::Allocator::HorizonProtectCode(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, false)) return false;
++      if (PermissionSMC) {
++        const uint64_t Page = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
++        bool Promote = false;
++        {
++          std::scoped_lock HotLock(HotPagesLock);
++          auto& Slot = HotPages[(Page >> 12) % HotPageSlots];
++          if (Slot.Page != Page) {
++            Slot.Page = Page;
++            Slot.Count = 0;
++          }
++          Promote = ++Slot.Count == HotPageFaults;
++        }
++        if (Promote) {
++          std::unique_lock Lock(IntervalsLock);
++          NativeWriteIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
++        }
++      }
 +#else
        ULONG TmpProt;
        void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
@@ -1725,7 +2024,40 @@ index 155403d..d3f1e75 100644
      }
      DetectMonoBackpatcherBlock(Thread, HostPc);
      return true;
-@@ -256,6 +279,14 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
+@@ -244,6 +303,32 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+   return false;
+ }
+ 
++#ifdef FEX_HORIZON
++void InvalidationTracker::ClearHotPages(uint64_t Start, uint64_t Size) {
++  if (!Size) {
++    return;
++  }
++  std::scoped_lock HotLock(HotPagesLock);
++  if (Size >= HotPageSlots * FEXCore::Utils::FEX_PAGE_SIZE) {
++    for (auto& Slot : HotPages) {
++      Slot = {};
++    }
++    return;
++  }
++  const uint64_t PageStart = Start & FEXCore::Utils::FEX_PAGE_MASK;
++  const uint64_t End = Size > std::numeric_limits<uint64_t>::max() - Start ? std::numeric_limits<uint64_t>::max() : Start + Size;
++  for (uint64_t Page = PageStart; Page < End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
++    auto& Slot = HotPages[(Page >> 12) % HotPageSlots];
++    if (Slot.Page == Page) {
++      Slot = {};
++    }
++    if (Page > std::numeric_limits<uint64_t>::max() - FEXCore::Utils::FEX_PAGE_SIZE) {
++      break;
++    }
++  }
++}
++#endif
++
+ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+@@ -256,6 +341,14 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
    }
    const auto RWXResult = RWXIntervals.Query(Address);
    if (RWXResult.Enclosed) {
@@ -1740,7 +2072,7 @@ index 155403d..d3f1e75 100644
      return {RWXResult.Interval.Offset, RWXResult.Interval.End - RWXResult.Interval.Offset, true};
    } else if (RWXResult.Size && RWXResult.Size < XResult.Size) {
      return {XResult.Interval.Offset, RWXResult.Interval.Offset - XResult.Interval.Offset, false};
-@@ -302,10 +333,16 @@ void InvalidationTracker::DisableSMCDetection() {
+@@ -302,10 +395,16 @@ void InvalidationTracker::DisableSMCDetection() {
    do {
      Query = RWXIntervals.Query(Address);
      if (Query.Enclosed) {
@@ -1757,7 +2089,7 @@ index 155403d..d3f1e75 100644
      }
      Address += Query.Size;
    } while (Query.Size);
-@@ -339,6 +376,10 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
+@@ -339,6 +438,10 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
  }
  
  bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked) {
@@ -1768,7 +2100,7 @@ index 155403d..d3f1e75 100644
    const auto End = Address + Size;
    std::shared_lock Lock(IntervalsLock);
  
-@@ -360,10 +401,16 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+@@ -360,10 +463,16 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
          }
          HitRWXInterval = true;
        }
@@ -1785,7 +2117,7 @@ index 155403d..d3f1e75 100644
      } else if (!Query.Size) {
        // No more regions past `Address` in the interval list
        break;
-@@ -375,4 +422,24 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+@@ -375,4 +484,24 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
    return HitRWXInterval;
  }
  
@@ -1811,7 +2143,7 @@ index 155403d..d3f1e75 100644
 +
  } // namespace FEX::Windows
 diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
-index d2a80bc..9f2b156 100644
+index d2a80bc..042681d 100644
 --- a/Source/Windows/Common/InvalidationTracker.h
 +++ b/Source/Windows/Common/InvalidationTracker.h
 @@ -38,6 +38,9 @@ public:
@@ -1824,13 +2156,27 @@ index d2a80bc..9f2b156 100644
  
    FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
  
-@@ -60,6 +63,10 @@ private:
+@@ -58,8 +61,24 @@ private:
+   ULONG GetTrapProt(uint64_t Address) const;
+   ULONG GetUntrapProt(uint64_t Address) const;
  
++#ifdef FEX_HORIZON
++  void ClearHotPages(uint64_t Start, uint64_t Size);
++#endif
++
    FEXCore::IntervalList<uint64_t> XIntervals;
    FEXCore::IntervalList<uint64_t> RWXIntervals;
 +#ifdef FEX_HORIZON
++  static constexpr size_t HotPageSlots = 512;
++  static constexpr uint32_t HotPageFaults = 16;
++  struct HotPageSlot {
++    uint64_t Page;
++    uint32_t Count;
++  };
 +  FEXCore::IntervalList<uint64_t> NativeWriteIntervals;
 +  bool PermissionSMC {};
++  std::mutex HotPagesLock;
++  HotPageSlot HotPages[HotPageSlots] {};
 +#endif
    std::shared_mutex IntervalsLock;
    FEXCore::Context::Context& CTX;
@@ -1954,9 +2300,18 @@ index ded646b..8d803fd 100644
    if (Status) {
      SetLastError(RtlNtStatusToDosError(Status));
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index c0a35ae..4acd443 100644
+index c0a35ae..d26f435 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
+@@ -146,7 +146,7 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
+ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
+ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
+-std::mutex ThreadCreationMutex;
++std::recursive_mutex ThreadCreationMutex;
+ // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
+ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+ 
 @@ -636,6 +636,9 @@ void BTCpuProcessInit() {
  
    FEX::Windows::Allocator::SetupHooks(NtDll);
