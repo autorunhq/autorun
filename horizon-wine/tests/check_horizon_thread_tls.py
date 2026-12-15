@@ -59,7 +59,15 @@ static unsigned resource_info, resource_closes;
 static u64 collision_address = 0x2ddf000, tls_address;
 static s64 threads_used = 96;
 static u64 clock_ns = 1000000000, place_at;
-static unsigned sleeps, notes, joined, thread_ended;
+static unsigned sleeps, notes, joined, thread_ended, holders;
+static __thread int horizon_thread_no_wait;
+unsigned int wine_nx_tls_give_place(void) __attribute__((weak));
+unsigned int wine_nx_tls_give_place(void) {  /* horizon-wine/source/runtime.c */
+  if (!holders) return 0;
+  --holders;
+  --threads_used;
+  return 1;
+}
 static struct { unsigned tebs; } horizon_lifecycle;
 @ZOMBIES@
 static struct horizon_zombie_list horizon_server_zombies = { .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -180,6 +188,21 @@ static void check_limit(void) {
   joined = 1;  /* so does the Wine thread that ended last */
   assert(threads_used == 96 && !create(&handle) && !sleeps);
   close_thread(handle);
+  threads_used = 96;
+  holders = 1;  /* and one of the runtime's that holds a thread-local page */
+  assert(!create(&handle) && !holders && !sleeps);
+  close_thread(handle);
+  /* a server worker is refused at once, having looked for what has ended, but not for a Wine thread */
+  threads_used = 96;
+  horizon_thread_no_wait = 1;
+  joined = 1;
+  before = creates;
+  assert(create(&handle) == refused && creates == before && !sleeps && joined == 1);
+  holders = 1;
+  assert(!create(&handle) && creates == before + 1 && !sleeps && joined == 1);
+  close_thread(handle);
+  joined = 0;
+  horizon_thread_no_wait = 0;
   /* a thread that ends later gives its place, with nothing asked of the kernel until then */
   threads_used = 96;
   place_at = clock_ns + 300000000;

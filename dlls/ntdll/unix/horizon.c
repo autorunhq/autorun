@@ -440,6 +440,11 @@ struct horizon_pipe
     unsigned int read_waiters;  /* threads waiting in can_read, so only they are signaled */
     unsigned int write_waiters; /* threads waiting in can_write */
     unsigned int client_cores;  /* request pipes: the cores their client thread is pinned to */
+    /* Request pipes of the server pool's clients: called with the mutex held when
+     * there is something to read. What it returns is for horizon_server_pool_call,
+     * after unlocking. */
+    int (*on_data)( void *context );
+    void *on_data_context;
     unsigned char buffer[HORIZON_PIPE_BUFFER_SIZE];
 };
 
@@ -448,6 +453,8 @@ struct horizon_pipe_file
     struct horizon_pipe *pipe;
     int write_end;
 };
+
+static void horizon_server_pool_call( int wanted );
 
 struct horizon_fd_message
 {
@@ -3331,6 +3338,10 @@ struct horizon_server_connection
     void *direct_reply;
     void *direct_data;
     size_t direct_size;
+    /* A client of the pool: its place among those waiting for a worker. */
+    struct horizon_server_connection *pool_next;
+    int pooled;
+    int pool_queued;
 };
 
 struct horizon_sync_waiter
@@ -3371,6 +3382,7 @@ struct horizon_server_object
     unsigned int max;
     struct horizon_mutex_state mutex;
     struct horizon_thread_state thread;
+    struct horizon_server_connection *starting;  /* whose init_thread waits for the start gate */
     union
     {
         struct horizon_server_object *thread_next;
@@ -3463,6 +3475,30 @@ static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t horizon_server_objects_cond = PTHREAD_COND_INITIALIZER;
 static unsigned int horizon_server_sleepers;  /* guarded by horizon_server_objects_mutex */
 static struct horizon_sync_waiter *horizon_sync_waiters;
+
+/* With Horizon sync, waits and the commonest lookups are served on the calling
+ * thread (horizon_server_sync_call), and the clients share a few workers for
+ * the rest instead of having a thread each: every Windows thread took two of
+ * the application's 96. A client's request pipe queues it when it holds
+ * something to read; it is queued once and one worker serves it at a time, so
+ * its requests stay in order. Guarded by its mutex, which is taken after a
+ * pipe's and after horizon_server_objects_mutex, and takes nothing itself. */
+#define HORIZON_SERVER_POOL_KEEP   2   /* workers that stay with nothing to do */
+#define HORIZON_SERVER_POOL_RUN    4   /* workers that may be serving at once */
+#define HORIZON_SERVER_POOL_LINGER 20  /* empty waits (250 ms) before one leaves */
+
+static struct
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    struct horizon_server_connection *head, *tail;  /* clients waiting for a worker */
+    unsigned int queued;
+    unsigned int workers;   /* all of them, including: */
+    unsigned int starting;  /* not running yet */
+    unsigned int idle;      /* waiting for a client */
+    unsigned int blocked;   /* waiting for another thread inside a request */
+} horizon_server_pool = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+
 static void horizon_sync_notify_object_locked( struct horizon_server_object *object, int satisfy );
 static void horizon_sync_notify_async_locked(void);
 static unsigned int horizon_server_find_io_object_locked( unsigned int handle, struct horizon_server_object **object );
@@ -3500,10 +3536,18 @@ static void horizon_server_signal_changed_locked(void)
     for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next) horizon_sync_notify_locked( waiter );
 }
 
+static __thread int horizon_server_pool_worker;
+static __thread int horizon_server_pool_blocked;
+static __thread unsigned int horizon_server_pool_core_mask;
+/* Set around a thread creation that is better refused than late. */
+static __thread int horizon_thread_no_wait;
+static int horizon_server_pool_blocking_locked( void );
+
 /* Sleeps with horizon_server_objects_mutex held until an object changes or
  * timeout (100ns, at most HORIZON_SERVER_WAIT_SLICE) passes. */
 static void horizon_server_sleep_locked( long long timeout )
 {
+    if (horizon_server_pool_worker && horizon_server_pool_blocking_locked()) return; /* look again */
     if (timeout > HORIZON_SERVER_WAIT_SLICE) timeout = HORIZON_SERVER_WAIT_SLICE;
     horizon_server_sleepers++;
     /* libnx's relative wait: newlib's pthread_cond_timedwait reads the realtime
@@ -4268,17 +4312,23 @@ static int horizon_pipe_close_r( struct _reent *r, void *fdptr )
 {
     struct horizon_pipe_file *file = *(struct horizon_pipe_file **)fdptr;
     struct horizon_pipe *pipe;
+    int wanted = 0;
 
     (void)r;
     if (!file) return 0;
 
     pipe = file->pipe;
     pthread_mutex_lock( &pipe->mutex );
-    if (file->write_end) pipe->write_open = 0;
+    if (file->write_end)
+    {
+        pipe->write_open = 0;
+        if (pipe->on_data) wanted = pipe->on_data( pipe->on_data_context );
+    }
     else pipe->read_open = 0;
     pthread_cond_broadcast( &pipe->can_read );
     pthread_cond_broadcast( &pipe->can_write );
     pthread_mutex_unlock( &pipe->mutex );
+    if (wanted) horizon_server_pool_call( wanted );
 
     free( file );
     *(struct horizon_pipe_file **)fdptr = NULL;
@@ -4322,6 +4372,7 @@ static ssize_t horizon_pipe_write_r( struct _reent *r, void *fdptr, const char *
     struct horizon_pipe_file *file = *(struct horizon_pipe_file **)fdptr;
     struct horizon_pipe *pipe;
     unsigned int wake;
+    int wanted;
     size_t total = 0;
 
     if (!file || !file->write_end)
@@ -4339,6 +4390,13 @@ static ssize_t horizon_pipe_write_r( struct _reent *r, void *fdptr, const char *
 
         while (pipe->read_open && pipe->used == HORIZON_PIPE_BUFFER_SIZE)
         {
+            if (pipe->on_data && (wanted = pipe->on_data( pipe->on_data_context )))
+            {
+                pthread_mutex_unlock( &pipe->mutex );
+                horizon_server_pool_call( wanted );
+                pthread_mutex_lock( &pipe->mutex );
+                if (!pipe->read_open || pipe->used != HORIZON_PIPE_BUFFER_SIZE) break;
+            }
             /* The reader has to make room first. */
             if (pipe->read_waiters) pthread_cond_signal( &pipe->can_read );
             pipe->write_waiters++;
@@ -4363,11 +4421,13 @@ static ssize_t horizon_pipe_write_r( struct _reent *r, void *fdptr, const char *
         total += chunk;
     }
     wake = pipe->read_waiters;
+    wanted = pipe->on_data ? pipe->on_data( pipe->on_data_context ) : 0;
     pthread_mutex_unlock( &pipe->mutex );
     /* A signal is a system call on Horizon, so only for a waiting reader, and
      * after unlocking, or the reader wakes straight into this thread's lock and
      * the unlock becomes a second system call (2% of NFSU2's main thread). */
     if (wake) pthread_cond_signal( &pipe->can_read );
+    if (wanted) horizon_server_pool_call( wanted );
     return total;
 }
 
@@ -7448,6 +7508,7 @@ static void horizon_server_end_thread_locked( struct horizon_server_connection *
     horizon_server_end_completion_wait_locked( connection );
     if (!thread) return;
     connection->thread = NULL;
+    thread->starting = NULL;
     if (horizon_thread_mark_terminated( &thread->thread, horizon_server_now() ))
         horizon_server_running_threads--;
     horizon_message_queue_drop( &horizon_posted_messages, thread->thread.tid, 0 );
@@ -7595,13 +7656,30 @@ static int horizon_server_handle_init_process_done( struct horizon_server_connec
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+/* The start gate of CREATE_SUSPENDED: init_thread is answered once the thread may
+ * run, by whoever resumes or ends it, so no Windows code runs first and no server
+ * thread waits with it. Wine's kernelbase creates every thread suspended and
+ * resumes it after NtCreateThreadEx returns. */
+static int horizon_server_start_thread_locked( struct horizon_server_object *thread )
+{
+    struct horizon_server_connection *connection = thread->starting;
+    struct horizon_init_thread_reply reply;
+
+    if (!connection || !horizon_thread_may_start( &thread->thread )) return 0;
+    thread->starting = NULL;
+    thread->thread.started = 1;
+    memset( &reply, 0, sizeof(reply) );
+    reply.header.error = HORIZON_STATUS_SUCCESS;
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
 static int horizon_server_handle_init_thread( struct horizon_server_connection *connection,
                                               const unsigned char *message )
 {
     const struct horizon_init_thread_request *request = (const void *)message;
     struct horizon_init_thread_reply reply;
     unsigned int handle;
-    int reply_fd, wait_fd;
+    int reply_fd, wait_fd, status;
 
     reply_fd = horizon_server_take_client_fd( &handle );
     wait_fd = horizon_server_take_client_fd( &handle );
@@ -7618,19 +7696,11 @@ static int horizon_server_handle_init_thread( struct horizon_server_connection *
     {
         connection->thread->thread.teb = request->teb;
         connection->thread->thread.entry = request->entry;
+        connection->thread->starting = connection;
+        status = horizon_server_start_thread_locked( connection->thread );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        return status;
     }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
-
-    /* CREATE_SUSPENDED: hold the reply until resume_thread opens the start
-     * gate, so no Windows code runs first. Wine's kernelbase creates every
-     * thread suspended and resumes it after NtCreateThreadEx returns. */
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    while (connection->thread && !horizon_thread_may_start( &connection->thread->thread ))
-    {
-        horizon_server_sleep_locked( HORIZON_SERVER_WAIT_SLICE );
-        horizon_server_quit_check_locked();
-    }
-    if (connection->thread) connection->thread->thread.started = 1;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     memset( &reply, 0, sizeof(reply) );
@@ -12772,6 +12842,8 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
  */
 
 static void *horizon_server_thread( void *param );
+static int horizon_server_pool_enabled( void );
+static int horizon_server_pool_add( struct horizon_server_connection *connection );
 
 #ifndef HORIZON_STANDALONE_SYNTAX
 static void horizon_server_set_suspend_doorbell_locked( struct horizon_server_object *object, int value )
@@ -12789,12 +12861,13 @@ static void horizon_server_set_suspend_doorbell_locked( struct horizon_server_ob
  * threads stop crowding the process's default core. */
 static void horizon_server_follow_client( struct horizon_server_connection *connection )
 {
+    unsigned int *followed = horizon_server_pool_worker ? &horizon_server_pool_core_mask : &connection->core_mask;
     unsigned int mask;
 
     if (!connection->request_pipe) return;
     mask = __atomic_load_n( &connection->request_pipe->client_cores, __ATOMIC_RELAXED );
-    if (!mask || mask == connection->core_mask) return;
-    connection->core_mask = mask;
+    if (!mask || mask == *followed) return;
+    *followed = mask;
     svcSetThreadCoreMask( CUR_THREAD_HANDLE, lowest_set_core( mask ), mask );
 }
 
@@ -12856,7 +12929,11 @@ static int horizon_server_handle_new_thread( struct horizon_server_connection *c
         return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
     }
 
-    if ((errno = pthread_create( &thread, NULL, horizon_server_thread, thread_connection )))
+    if (horizon_server_pool_enabled())
+        errno = horizon_server_pool_add( thread_connection ) ? 0 : EBADF;
+    else
+        errno = pthread_create( &thread, NULL, horizon_server_thread, thread_connection );
+    if (errno)
     {
         pthread_mutex_lock( &horizon_server_objects_mutex );
         horizon_server_end_thread_locked( thread_connection );
@@ -12894,7 +12971,8 @@ static int horizon_server_handle_resume_thread( struct horizon_server_connection
             horizon_server_set_suspend_doorbell_locked( object, 0 );
 #endif
     }
-    horizon_server_signal_changed_locked();  /* the start gate */
+    if (object) horizon_server_start_thread_locked( object );
+    horizon_server_signal_changed_locked();
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     reply.header.error = status;
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
@@ -17149,6 +17227,7 @@ static void horizon_sync_sleep_locked( struct horizon_sync_waiter *waiter, long 
     LARGE_INTEGER now;
     int have_time = 0;
 
+    if (horizon_server_pool_worker) horizon_server_pool_blocking_locked();
     /* Keep quit responsive without rechecking ordinary waits every 20 ms. */
     if (timeout > 2500000) timeout = 2500000;
     for (unsigned int i = 0; i < waiter->count; i++)
@@ -17648,21 +17727,11 @@ int horizon_server_sync_call( unsigned int tid, const void *message, const void 
     return 1;
 }
 
-static void *horizon_server_thread( void *param )
+/* Serves one request. Returns 0 when the client is gone. */
+static int horizon_server_serve_one( struct horizon_server_connection *connection )
 {
-    struct horizon_server_connection *connection = param;
     unsigned char message[HORIZON_SERVER_FIXED_MESSAGE_SIZE];
-    struct horizon_zombie *zombie;
 
-    horizon_server_current = connection;
-    connection->request_pipe = horizon_pipe_from_fd( connection->request_fd );
-    if (wine_nx_thread_register) wine_nx_thread_register( 's', connection->tid, NULL );
-    /* A client blocks until this thread replies. At the program threads'
-     * priority (59) it waited for a round-robin slice behind whatever else ran
-     * on the core: 0.1-0.9 ms per request in NFSU2. Above them, below the audio
-     * feeder (56), it answers as soon as the client blocks. */
-    svcSetThreadPriority( CUR_THREAD_HANDLE, 0x39 );
-    for (;;)
     {
         {
             extern volatile int wine_nx_quit_requested __attribute__((weak));
@@ -17675,7 +17744,7 @@ static void *horizon_server_thread( void *param )
         int status = 0;
         int ret = horizon_read_exact( connection->request_fd, message, sizeof(message) );
 
-        if (ret <= 0) break;
+        if (ret <= 0) return 0;
         horizon_server_follow_client( connection );
         if (header->request_size)
         {
@@ -17683,13 +17752,12 @@ static void *horizon_server_thread( void *param )
             {
                 if (connection->reply_fd != -1)
                     status = horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_NO_MEMORY );
-                if (status) goto done;
-                continue;
+                return !status;
             }
             if (horizon_read_exact( connection->request_fd, request_data, header->request_size ) <= 0)
             {
                 free( request_data );
-                break;
+                return 0;
             }
         }
 
@@ -18268,10 +18336,19 @@ static void *horizon_server_thread( void *param )
         }
 
         free( request_data );
-        if (status) goto done;
+        return !status;
     }
+}
 
-done:
+/* The client is gone: ends its thread object, and frees the connection. */
+static void horizon_server_finish_connection( struct horizon_server_connection *connection )
+{
+    if (connection->pooled)
+    {
+        pthread_mutex_lock( &connection->request_pipe->mutex );
+        connection->request_pipe->on_data = NULL;
+        pthread_mutex_unlock( &connection->request_pipe->mutex );
+    }
     /* The client closed its request pipe last in exit_thread: every Windows
      * frame is gone. Close our ends before signaling so a joiner observes
      * released pipes, then queue this pthread to be joined by another one. */
@@ -18287,11 +18364,226 @@ done:
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_server_current = NULL;
     free( connection );
+}
+
+/* A client blocks until its request is answered. At the program threads' priority
+ * (59) it waited for a round-robin slice behind whatever else ran on the core:
+ * 0.1-0.9 ms per request in NFSU2. Above them, below the audio feeder (56), the
+ * server answers as soon as the client blocks. */
+#define HORIZON_SERVER_THREAD_PRIORITY 0x39
+
+static void horizon_server_thread_ended( void )
+{
+    struct horizon_zombie *zombie;
+
     if (wine_nx_thread_unregister) wine_nx_thread_unregister();
     horizon_zombie_reap( &horizon_server_zombies );
     if ((zombie = malloc( sizeof(*zombie) )))
         horizon_zombie_push( &horizon_server_zombies, zombie, pthread_self() );
+}
+
+/* The thread of one client: the first one, and all of them without Horizon sync. */
+static void *horizon_server_thread( void *param )
+{
+    struct horizon_server_connection *connection = param;
+
+    horizon_server_current = connection;
+    connection->request_pipe = horizon_pipe_from_fd( connection->request_fd );
+    if (wine_nx_thread_register) wine_nx_thread_register( 's', connection->tid, NULL );
+    svcSetThreadPriority( CUR_THREAD_HANDLE, HORIZON_SERVER_THREAD_PRIORITY );
+    while (horizon_server_serve_one( connection )) {}
+    horizon_server_finish_connection( connection );
+    horizon_server_thread_ended();
     return NULL;
+}
+
+static int horizon_server_pool_enabled( void )
+{
+    return horizon_fast_sync_enabled;
+}
+
+/* Returns 1, with the worker counted, if the caller is to start one: somebody waits
+ * whom no idle or starting worker is going to take. Extra workers cover requests that
+ * take long, such as opening a file on the card. */
+static int horizon_server_pool_want_worker_locked( void )
+{
+    if (horizon_server_pool.queued <= horizon_server_pool.idle + horizon_server_pool.starting) return 0;
+    if (horizon_server_pool.workers - horizon_server_pool.blocked >= HORIZON_SERVER_POOL_RUN) return 0;
+    horizon_server_pool.workers++;
+    horizon_server_pool.starting++;
+    return 1;
+}
+
+static void horizon_server_pool_append_locked( struct horizon_server_connection *connection )
+{
+    connection->pool_next = NULL;
+    if (horizon_server_pool.tail) horizon_server_pool.tail->pool_next = connection;
+    else horizon_server_pool.head = connection;
+    horizon_server_pool.tail = connection;
+    horizon_server_pool.queued++;
+}
+
+#define HORIZON_SERVER_POOL_WAKE  1
+#define HORIZON_SERVER_POOL_START 2
+
+/* horizon_pipe.on_data */
+static int horizon_server_pool_ready( void *context )
+{
+    struct horizon_server_connection *connection = context;
+    int wanted = 0;
+
+    pthread_mutex_lock( &horizon_server_pool.mutex );
+    if (!connection->pool_queued)
+    {
+        connection->pool_queued = 1;
+        horizon_server_pool_append_locked( connection );
+        if (horizon_server_pool.idle) wanted = HORIZON_SERVER_POOL_WAKE;
+    }
+    if (horizon_server_pool_want_worker_locked()) wanted |= HORIZON_SERVER_POOL_START;
+    pthread_mutex_unlock( &horizon_server_pool.mutex );
+    return wanted;
+}
+
+/* Waits for a client. Returns NULL when this worker is one too many. */
+static struct horizon_server_connection *horizon_server_pool_next_locked( void )
+{
+    struct horizon_server_connection *connection;
+    unsigned int waits = 0;
+
+    horizon_server_pool.idle++;
+    while (!(connection = horizon_server_pool.head))
+    {
+        if (waits++ >= HORIZON_SERVER_POOL_LINGER &&
+            horizon_server_pool.workers - horizon_server_pool.blocked > HORIZON_SERVER_POOL_KEEP) break;
+        horizon_cond_wait_quit( &horizon_server_pool.cond, &horizon_server_pool.mutex );
+    }
+    horizon_server_pool.idle--;
+    if (!connection) return NULL;
+    if (!(horizon_server_pool.head = connection->pool_next)) horizon_server_pool.tail = NULL;
+    horizon_server_pool.queued--;
+    return connection;
+}
+
+static void *horizon_server_pool_thread( void *param )
+{
+    struct horizon_server_connection *connection;
+
+    (void)param;
+    horizon_server_pool_worker = 1;
+    if (wine_nx_thread_register) wine_nx_thread_register( 's', 0, NULL );
+    svcSetThreadPriority( CUR_THREAD_HANDLE, HORIZON_SERVER_THREAD_PRIORITY );
+    pthread_mutex_lock( &horizon_server_pool.mutex );
+    horizon_server_pool.starting--;
+    while ((connection = horizon_server_pool_next_locked()))
+    {
+        pthread_mutex_unlock( &horizon_server_pool.mutex );
+        horizon_server_current = connection;
+        if (horizon_server_serve_one( connection ))
+        {
+            struct horizon_pipe *pipe = connection->request_pipe;
+
+            /* What the client writes from here on queues it in horizon_server_pool_ready. */
+            pthread_mutex_lock( &pipe->mutex );
+            pthread_mutex_lock( &horizon_server_pool.mutex );
+            if (pipe->used || !pipe->write_open) horizon_server_pool_append_locked( connection );
+            else connection->pool_queued = 0;
+            pthread_mutex_unlock( &pipe->mutex );
+        }
+        else
+        {
+            horizon_server_finish_connection( connection );
+            pthread_mutex_lock( &horizon_server_pool.mutex );
+        }
+        horizon_server_current = NULL;
+        if (horizon_server_pool_blocked) horizon_server_pool.blocked--;
+        horizon_server_pool_blocked = 0;
+    }
+    horizon_server_pool.workers--;
+    pthread_mutex_unlock( &horizon_server_pool.mutex );
+    horizon_server_thread_ended();
+    return NULL;
+}
+
+/* Starts a worker that is counted already. It may be called with locks of the
+ * client's held, so it does not wait for a place at the thread limit; a worker
+ * blocked in a request asks for it again. */
+static int horizon_server_pool_start_worker( void )
+{
+    pthread_t thread;
+    int error;
+
+    horizon_thread_no_wait = 1;
+    error = pthread_create( &thread, NULL, horizon_server_pool_thread, NULL );
+    horizon_thread_no_wait = 0;
+    if (!error) return 1;
+    pthread_mutex_lock( &horizon_server_pool.mutex );
+    horizon_server_pool.workers--;
+    horizon_server_pool.starting--;
+    pthread_mutex_unlock( &horizon_server_pool.mutex );
+    return 0;
+}
+
+static void horizon_server_pool_call( int wanted )
+{
+    if (wanted & HORIZON_SERVER_POOL_WAKE) pthread_cond_signal( &horizon_server_pool.cond );
+    if (wanted & HORIZON_SERVER_POOL_START) horizon_server_pool_start_worker();
+}
+
+/* A worker is about to sleep inside a request, with horizon_server_objects_mutex
+ * held: another one takes over. Returns 1 if the lock was let go to start it, so what
+ * the caller waits for may have come meanwhile. */
+static int horizon_server_pool_blocking_locked( void )
+{
+    int start;
+
+    pthread_mutex_lock( &horizon_server_pool.mutex );
+    if (!horizon_server_pool_blocked) horizon_server_pool.blocked++;
+    horizon_server_pool_blocked = 1;
+    if (!(start = horizon_server_pool_want_worker_locked()) &&
+        horizon_server_pool.workers == horizon_server_pool.blocked)
+    {
+        horizon_server_pool.workers++;
+        horizon_server_pool.starting++;
+        start = 1;
+    }
+    pthread_mutex_unlock( &horizon_server_pool.mutex );
+    if (!start) return 0;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    start = horizon_server_pool_start_worker();
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    return start;
+}
+
+/* Gives a new client to the pool. Returns 0 if there is no worker to serve it. */
+static int horizon_server_pool_add( struct horizon_server_connection *connection )
+{
+    struct horizon_pipe *pipe = horizon_pipe_from_fd( connection->request_fd );
+    int start, served, wanted;
+
+    if (!pipe) return 0;
+    do
+    {
+        pthread_mutex_lock( &horizon_server_pool.mutex );
+        if ((start = horizon_server_pool.workers < HORIZON_SERVER_POOL_KEEP))
+        {
+            horizon_server_pool.workers++;
+            horizon_server_pool.starting++;
+        }
+        served = horizon_server_pool.workers - start > 0;
+        pthread_mutex_unlock( &horizon_server_pool.mutex );
+    }
+    while (start && horizon_server_pool_start_worker());
+    if (!served) return 0;
+
+    connection->request_pipe = pipe;
+    connection->pooled = 1;
+    pthread_mutex_lock( &pipe->mutex );
+    pipe->on_data = horizon_server_pool_ready;
+    pipe->on_data_context = connection;
+    wanted = pipe->used || !pipe->write_open ? horizon_server_pool_ready( connection ) : 0;
+    pthread_mutex_unlock( &pipe->mutex );
+    if (wanted) horizon_server_pool_call( wanted );
+    return 1;
 }
 
 unsigned int horizon_server_protocol_version(void)
@@ -21677,6 +21969,14 @@ static unsigned int horizon_reap_ended_threads( void )
     return horizon_zombie_reap_ended( &horizon_server_zombies ) + horizon_join_ended_thread();
 }
 
+/* One of the runtime's threads that only keep a thread-local page where it is ends. */
+static int horizon_tls_give_place( void )
+{
+    extern unsigned int wine_nx_tls_give_place( void ) __attribute__((weak));
+
+    return &wine_nx_tls_give_place && wine_nx_tls_give_place();
+}
+
 static int horizon_threads_at_limit( void )
 {
     s64 used = 0, limit = 0;
@@ -21750,9 +22050,17 @@ Result __wrap_svcCreateThread( Handle *handle, ThreadFunc entry, void *arg, void
         int may_wait = horizon_thread_may_wait();
         char message[96];
 
-        rc = horizon_create_thread_once( handle, entry, arg, stack, priority, core, may_wait, &retries );
-        if (rc != MAKERESULT( Module_Kernel, KernelError_OutOfResource ) || !may_wait) break;
-        if (horizon_reap_ended_threads()) continue;
+        rc = horizon_create_thread_once( handle, entry, arg, stack, priority, core,
+                                         may_wait || horizon_thread_no_wait, &retries );
+        if (rc != MAKERESULT( Module_Kernel, KernelError_OutOfResource )) break;
+        if (horizon_thread_no_wait)
+        {
+            /* A Wine thread's end may need a lock the caller holds. */
+            if (horizon_zombie_reap_ended( &horizon_server_zombies ) || horizon_tls_give_place()) continue;
+            return rc;
+        }
+        if (!may_wait) break;
+        if (horizon_reap_ended_threads() || horizon_tls_give_place()) continue;
         now = armTicksToNs( armGetSystemTick() );
         if (!waited_from) waited_from = noted = now;
         else if (now - waited_from >= HORIZON_THREAD_WAIT_NS) break;

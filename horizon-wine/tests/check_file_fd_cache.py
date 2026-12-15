@@ -95,6 +95,17 @@ static int horizon_server_write_reply( int fd, const void *reply, unsigned int s
     return 0;
 }
 
+static void horizon_server_sync_lock( const struct horizon_server_connection *connection )
+{
+    (void)connection;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+}
+static int horizon_server_sync_reply( struct horizon_server_connection *connection, const void *reply,
+                                      size_t size, const void *data, size_t data_size )
+{
+    return horizon_server_write_reply( connection->reply_fd, reply, size, data, data_size );
+}
+
 @BODY@
 
 /* The reply to get_handle_fd for a file opened with this access and these options. */
