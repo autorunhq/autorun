@@ -4996,6 +4996,7 @@ static BOOL show_window( HWND hwnd, INT cmd )
     BOOL was_visible = (style & WS_VISIBLE) != 0;
     BOOL show_flag = TRUE;
     BOOL nx_fullscreen = FALSE;
+    BOOL nx_promoted = FALSE;
     RECT newPos = {0, 0, 0, 0};
     UINT new_swp, swp = 0, context;
 
@@ -5016,7 +5017,10 @@ static BOOL show_window( HWND hwnd, INT cmd )
         nx_trace_window_words( hwnd );
     }
     if (nx_fullscreen && (cmd == SW_SHOW || cmd == SW_SHOWNORMAL || cmd == SW_SHOWDEFAULT))
+    {
         cmd = SW_SHOWMAXIMIZED;
+        nx_promoted = TRUE;
+    }
 #endif
 
     if ((!(style & (WS_POPUP | WS_CHILD))
@@ -5104,7 +5108,8 @@ static BOOL show_window( HWND hwnd, INT cmd )
     }
 #endif
 
-    if ((show_flag != was_visible || cmd == SW_SHOWNA) && cmd != SW_SHOWMAXIMIZED && !(swp & SWP_STATECHANGED))
+    if ((show_flag != was_visible || cmd == SW_SHOWNA) &&
+        (nx_promoted || (cmd != SW_SHOWMAXIMIZED && !(swp & SWP_STATECHANGED))))
     {
         send_message( hwnd, WM_SHOWWINDOW, show_flag, 0 );
         if (!is_window( hwnd )) goto done;
