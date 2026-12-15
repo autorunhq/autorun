@@ -11231,64 +11231,57 @@ static void horizon_report_missing_file( const char *path, unsigned int status,
     wine_nx_runtime_trace( message );
 }
 
-#define HORIZON_FILE_COPY_MAX_SIZE (64ull << 20)
+/* The server answers nothing else while it copies: 16 MB is 0.4 s of the card. */
+#define HORIZON_FILE_COPY_MAX_SIZE (16u << 20)
+
+extern int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size ) __attribute__((weak));
 
 /* The SD card will not open a file again while one of the program's handles
  * writes it, where Windows lets another handle read it if the sharing modes
  * allow: The Sims opens each of its characters to write and then again to
  * read. That reader gets a descriptor on a copy of the file as it is now, or
- * -1 when no handle of the program writes it or the copy fails.
- * ponytail: the copy does not see later writes through the other handle, and
- * files over HORIZON_FILE_COPY_MAX_SIZE stay refused; give each handle its own
- * position on the writer's descriptor if a game reads what it writes that way. */
+ * -1 when no handle of the program writes it or the copy fails. It does not
+ * see what the other handle writes later. A handle that only writes cannot be
+ * read from, and a file over HORIZON_FILE_COPY_MAX_SIZE stays refused. */
 static int horizon_open_file_copy( const char *path )
 {
     const struct horizon_server_handle_entry *other;
     struct horizon_memfile *copy;
-    unsigned long long copied = 0;
+    static LONG reported;
     int writer_fd = -1, fd = -1;
+    char message[448];
     struct stat st;
 
+    if (!wine_nx_sd_copy_open_file) return -1;
+    /* Held until the copy is made: no handle is closed without it. */
     pthread_mutex_lock( &horizon_server_objects_mutex );
     for (other = horizon_server_handles; other && writer_fd == -1; other = other->next)
     {
         const struct horizon_server_object *object = other->object;
 
         if (object->type == HORIZON_SERVER_OBJECT_FILE && !object->file_is_dir && object->file_fd != -1 &&
-            (object->file_access & 0x0006) && object->file_name && horizon_unix_path_equal( object->file_name, path ))
+            (object->file_access & 0x0006) && (object->file_access & 0x0001) &&
+            object->file_name && horizon_unix_path_equal( object->file_name, path ))
             writer_fd = object->file_fd;
     }
-    if (writer_fd != -1 && !fstat( writer_fd, &st ) && (unsigned long long)st.st_size <= HORIZON_FILE_COPY_MAX_SIZE &&
+    if (writer_fd != -1 && !fstat( writer_fd, &st ) && st.st_size <= HORIZON_FILE_COPY_MAX_SIZE &&
         (fd = horizon_memfile_create( (st.st_size / HORIZON_MEMFILE_PAGE_SIZE + 1) * HORIZON_MEMFILE_PAGE_SIZE, 0 )) != -1)
     {
         copy = horizon_memfile_from_fd( fd );
-        while (copied < (unsigned long long)st.st_size)
-        {
-            ssize_t ret = pread( writer_fd, copy->data + copied, st.st_size - copied, copied );
-
-            if (ret <= 0) break;
-            copied += ret;
-        }
-        if (copied == (unsigned long long)st.st_size)
-        {
-            static LONG reported;
-            char message[448];
-
-            copy->length = st.st_size;
-            if (__atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) <= 64)
-            {
-                snprintf( message, sizeof(message), "[FS] %s is open for writing; this handle reads a copy of %llu bytes",
-                          path, copied );
-                wine_nx_runtime_trace( message );
-            }
-        }
-        else
+        copy->length = st.st_size;
+        if (!wine_nx_sd_copy_open_file( writer_fd, copy->data, st.st_size ))
         {
             close( fd );
             fd = -1;
         }
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (fd != -1 && __atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) <= 64)
+    {
+        snprintf( message, sizeof(message), "[FS] %s is open for writing; this handle reads a copy of %llu bytes",
+                  path, (unsigned long long)st.st_size );
+        wine_nx_runtime_trace( message );
+    }
     return fd;
 }
 
@@ -11394,8 +11387,10 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
              * The result is taken before opendir() above replaces it. */
             else if (open_errno == EIO && open_result == 0xe02)
             {
-                if ((flags & O_ACCMODE) == O_RDONLY && !(flags & O_TRUNC) &&
-                    (fd = horizon_open_file_copy( filename )) != -1)
+                /* Only for a handle that reads: one for attributes, or to delete
+                 * or rename the file, has no use for a copy. */
+                if ((horizon_file_map_access( request->access ) & 0x0001) && (flags & O_ACCMODE) == O_RDONLY &&
+                    !(flags & O_TRUNC) && (fd = horizon_open_file_copy( filename )) != -1)
                 {
                     if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
                 }

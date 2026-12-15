@@ -26,15 +26,23 @@ static char *test_strdup( const char *str )
 struct _reent test_reent;
 static char heap;
 char *fake_heap_start = &heap, *fake_heap_end = &heap;
-const devoptab_t *devoptab_list[1];
+const devoptab_t *devoptab_list[2];
 
 static unsigned char data[15 * 1024 * 1024 + 17];
 static size_t data_size;
 static unsigned int card_reads;
 static int fail_open;
-static void (*during_write)(void);
+static void (*during_write)(void), (*during_read)(void);
 struct test_file { off_t pos; int flags; };
 static struct test_file reader, writer;
+
+/* Descriptor 5 is the writer's; 6 is another device's. */
+__handle *__get_handle( int fd )
+{
+    static __handle card_handle = { 0, 1, &writer }, other_handle = { 1, 1, &writer };
+
+    return fd == 5 ? &card_handle : fd == 6 ? &other_handle : NULL;
+}
 
 int FindDevice( const char *name ) { return strcmp( name, "sdmc:" ) ? -1 : 0; }
 void wine_nx_runtime_trace( const char *msg ) { (void)msg; }
@@ -68,6 +76,13 @@ static ssize_t card_read( struct _reent *r, void *fd, char *buf, size_t len )
     struct test_file *file = fd;
 
     card_reads++;
+    if (during_read)
+    {
+        void (*run)(void) = during_read;
+
+        during_read = NULL;
+        run();
+    }
     if ((file->flags & O_ACCMODE) == O_WRONLY) { r->_errno = EBADF; return -1; }
     if ((size_t)file->pos >= data_size) return 0;
     if (len > data_size - file->pos) len = data_size - file->pos;
@@ -106,6 +121,7 @@ static int card_stat( struct _reent *r, const char *path, struct stat *st )
 }
 
 static const devoptab_t card = {
+    .structSize = sizeof(struct test_file),
     .open_r = card_open, .close_r = card_close, .read_r = card_read, .write_r = card_write,
     .seek_r = card_seek, .fstat_r = card_fstat, .stat_r = card_stat,
 };
@@ -121,7 +137,7 @@ static void reset(void)
     sd_cache_off = fail_open = 0;
     card_reads = wine_nx_sd_reads = wine_nx_sd_hits = 0;
     sd_cache_settled_at = 0;
-    during_write = NULL;
+    during_write = during_read = NULL;
     data_size = sizeof(data);
     for (i = 0; i < data_size; i++) data[i] = (unsigned char)(i * 37 + (i >> 9));
 }
@@ -237,6 +253,68 @@ static void test_append(void)
     assert( !sd_cache_stat( &test_reent, "sdmc:/cache.bin", &st ) && st.st_size == 1025 );
 }
 
+static void write_text( const char *text )
+{
+    assert( sd_cache_write_file( &test_reent, &writer, text, strlen( text ) ) == (ssize_t)strlen( text ) );
+}
+
+static void write_during_copy(void) { write_text( "held" ); }
+
+static void write_directly_during_copy(void)
+{
+    static char block[SD_WRITE_DIRECT];
+
+    memset( block, 'd', sizeof(block) );
+    assert( sd_cache_write_file( &test_reent, &writer, block, sizeof(block) ) == sizeof(block) );
+}
+
+static void copy_during_write(void)
+{
+    char copy[4];
+
+    assert( wine_nx_sd_copy_open_file( 5, copy, 4 ) && !memcmp( copy, "save", 4 ) );
+}
+
+/* A copy has what the program wrote, held back or not, and the program's next
+ * write goes where it would have gone without the copy, whichever of the two
+ * is under way when the other starts. */
+static void test_copy_open_file(void)
+{
+    static char copy[4 * SD_WRITE_DIRECT];
+
+    data_size = 0;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/save.bin", O_RDWR | O_CREAT, 0 ) );
+    write_text( "save" );
+    assert( !data_size );  /* held */
+    assert( wine_nx_sd_copy_open_file( 5, copy, 4 ) && !memcmp( copy, "save", 4 ) );
+    assert( sd_write_buffers && sd_write_buffers->len == 4 );  /* the window is the writer's still */
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 4 );
+
+    during_read = write_during_copy;
+    assert( wine_nx_sd_copy_open_file( 5, copy, 4 ) && !memcmp( copy, "save", 4 ) );
+    write_text( "end" );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 11 );
+
+    during_read = write_directly_during_copy;
+    assert( wine_nx_sd_copy_open_file( 5, copy, 11 ) && !memcmp( copy, "saveheldend", 11 ) );
+    during_write = copy_during_write;
+    write_directly_during_copy();
+    during_write = NULL;
+    write_text( "last" );
+    assert( wine_nx_sd_copy_open_file( 5, copy, 15 ) );
+    assert( data_size == 11 + 2 * SD_WRITE_DIRECT + 4 );
+    assert( !memcmp( data, "saveheldend", 11 ) && data[11] == 'd' && data[data_size - 5] == 'd' );
+    assert( !memcmp( data + data_size - 4, "last", 4 ) );
+
+    /* More than there is, a file that is not on the card, and no such descriptor. */
+    assert( sizeof(copy) > data_size && !wine_nx_sd_copy_open_file( 5, copy, sizeof(copy) ) );
+    assert( !wine_nx_sd_copy_open_file( 6, copy, 4 ) && !wine_nx_sd_copy_open_file( 7, copy, 4 ) );
+    /* A file open only for writing. */
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/save.bin", O_WRONLY, 0 ) );
+    assert( !wine_nx_sd_copy_open_file( 5, copy, 4 ) );
+}
+
 static void test_tiny_reads(void)
 {
     const size_t sizes[] = { 1, 4, 16 };
@@ -267,7 +345,7 @@ int main( int argc, char **argv )
         { "open-writer", test_open_writer }, { "open-failure", test_open_failure },
         { "tracking-failure", test_tracking_failure }, { "truncate", test_truncate },
         { "held-write", test_held_write }, { "shared-write", test_shared_write },
-        { "append", test_append }, { "tiny-reads", test_tiny_reads },
+        { "append", test_append }, { "copy-open-file", test_copy_open_file }, { "tiny-reads", test_tiny_reads },
     };
     unsigned int i;
 

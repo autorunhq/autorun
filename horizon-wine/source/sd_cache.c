@@ -561,6 +561,35 @@ static off_t sd_cache_seek( struct _reent *r, void *fd, off_t pos, int dir )
     return sd_cache_base->seek_r( r, fd, pos, dir );
 }
 
+/* Copies the first size bytes of a file the program has open on the card, which
+ * will not open it a second time while it is open for writing. Reading through
+ * the program's own descriptor, as pread() does, moves the position its next
+ * write goes to, and writes reach the card outside the lock. libnx keeps that
+ * position in its per-open data, beside the open file: a copy of the data reads
+ * the same file from a position of its own. The caller sees to it that the
+ * descriptor stays open. Returns 0 when fd is not a file on the card, is not
+ * open for reading, or has fewer bytes. */
+int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size )
+{
+    __handle *handle = sd_cache_base ? __get_handle( fd ) : NULL;
+    struct _reent *r = _REENT;
+    size_t done = 0;
+    ssize_t ret;
+    void *own;
+
+    if (!handle || devoptab_list[handle->device] != &sd_cache_device ||
+        !(own = malloc( sd_cache_base->structSize ))) return 0;
+    pthread_mutex_lock( &sd_cache_mutex );
+    /* What is held goes out, and the window stays for the writer. */
+    sd_cache_send_locked( r, sd_write_find( sd_write_buffers, handle->fileStruct ) );
+    memcpy( own, handle->fileStruct, sd_cache_base->structSize );
+    pthread_mutex_unlock( &sd_cache_mutex );
+    if (sd_cache_base->seek_r( r, own, 0, SEEK_SET ) != -1)
+        while (done < size && (ret = sd_cache_base_read( r, own, (char *)buf + done, size - done )) > 0) done += ret;
+    free( own );
+    return done == size;
+}
+
 static int sd_cache_fstat( struct _reent *r, void *fd, struct stat *st )
 {
     if (sd_cache_base->fstat_r( r, fd, st ) == -1) return -1;
