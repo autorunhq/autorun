@@ -1774,7 +1774,7 @@ enum program_row
     ROW_WINDOWS, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
     ROW_UPSCALING, ROW_UPSCALING_SHARPNESS,
-    ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_CPU, ROW_FOUR_CORES, ROW_LAZY_FILE_VIEWS, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
+    ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_CPU, ROW_FOUR_CORES, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, PROGRAM_ROWS
 };
 
@@ -2468,6 +2468,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "args.txt: %s", global_line );
         else snprintf( row->value, sizeof(row->value), "None" );
 
+        ADD_ROW( ROW_LANGUAGE, SECTION_GENERAL, "Language",
+                 "The Windows language the game runs under, which many games pick their own from. Games older than "
+                 "Unicode also show their text with it: a Japanese one needs Japanese." );
+        row->kind = UI_ROW_DROPDOWN;
+        row->choices = CONSOLE_LANGUAGE_COUNT;
+        snprintf( row->value, sizeof(row->value), "%s", console_languages[p->settings.language].label );
+
 #ifdef WINE_NX_FEX
         if (x86 || x64)
         {
@@ -2913,6 +2920,26 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             p->settings.lazy_file_views = action == UI_ACTION_RESET ? 0 : !p->settings.lazy_file_views;
             save_program_settings( l, p );
             break;
+
+        case ROW_LANGUAGE:
+        {
+            struct ui_row items[CONSOLE_LANGUAGE_COUNT] = {0};
+
+            if (action == UI_ACTION_RESET) p->settings.language = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                int selected;
+
+                for (i = 0; i < CONSOLE_LANGUAGE_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", console_languages[i].label );
+                selected = ui_settings_dropdown( ui, &list, items, CONSOLE_LANGUAGE_COUNT, p->settings.language );
+                if (selected < 0) break;
+                p->settings.language = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+        }
 
         case ROW_TOUCH_MAGNIFIER:
             p->settings.touch_magnifier = action == UI_ACTION_RESET ? 0 : !p->settings.touch_magnifier;

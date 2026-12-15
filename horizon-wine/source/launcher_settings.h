@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "console_language.h"
 #include "dxvk_releases.h"
 #include "touch_loupe.h"
 
@@ -192,6 +193,7 @@ struct launcher_settings
     int touch_magnifier_delay;  /* milliseconds the finger stays still before it does */
     int touch_magnifier_zoom;   /* how many times it is enlarged */
     int lazy_file_views;  /* views of files read from the card on demand */
+    int language;     /* of console_languages; 0 follows the console */
     int framebuffer;  /* 1: windows go to the framebuffer, 0: through the compositor */
     enum launcher_d3d_renderer d3d;
     enum dxvk_source dxvk_source;
@@ -422,6 +424,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (settings->touch_magnifier_zoom < TOUCH_LOUPE_ZOOM_MIN || settings->touch_magnifier_zoom > TOUCH_LOUPE_ZOOM_MAX)
         settings->touch_magnifier_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
     settings->lazy_file_views = launcher_setting_state( kv, "lazy-file-views" ) == 1;
+    settings->language = launcher_kv_get( kv, "language", value, sizeof(value) ) ? console_language_find( value ) : 0;
     settings->framebuffer = -1;
     if (launcher_kv_get( kv, "windows", value, sizeof(value) ))
     {
@@ -500,6 +503,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->touch_magnifier_delay < TOUCH_LOUPE_DELAY_MIN_MS ||
         settings->touch_magnifier_delay > TOUCH_LOUPE_DELAY_MAX_MS ||
         settings->touch_magnifier_zoom < TOUCH_LOUPE_ZOOM_MIN || settings->touch_magnifier_zoom > TOUCH_LOUPE_ZOOM_MAX ||
+        settings->language < 0 || settings->language >= CONSOLE_LANGUAGE_COUNT ||
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT) return 0;
     snprintf( delay, sizeof(delay), "%d", settings->touch_magnifier_delay );
@@ -517,6 +521,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "touch-magnifier-zoom",
                             settings->touch_magnifier_zoom == TOUCH_LOUPE_ZOOM_DEFAULT ? NULL : zoom ) &&
            launcher_kv_set( kv, "lazy-file-views", settings->lazy_file_views ? "1" : NULL ) &&
+           launcher_kv_set( kv, "language", console_languages[settings->language].locale ) &&
            launcher_kv_set( kv, "windows", settings->framebuffer < 0 ? NULL :
                                            settings->framebuffer ? "framebuffer" : "compositor" ) &&
            launcher_kv_set( kv, "d3d9", NULL ) &&

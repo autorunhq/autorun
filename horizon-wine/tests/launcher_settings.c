@@ -100,6 +100,17 @@ static void test_settings( const char *dir )
     load_text( &kv, "touch-magnifier=unknown\ntouch-magnifier-delay=5\n" );  /* unknown and out of range: the defaults */
     launcher_settings_read( &kv, &settings );
     assert( !settings.touch_magnifier && settings.touch_magnifier_delay == TOUCH_LOUPE_DELAY_DEFAULT_MS );
+    load_text( &kv, "language=ja-jp\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.language && !strcmp( console_languages[settings.language].locale, "ja-JP" ) );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "language=ja-JP\n" ) );
+    settings.language = 0;  /* the console's language leaves no line */
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "language=" ) );
+    load_text( &kv, "language=xx-XX\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.language );
+    settings.language = CONSOLE_LANGUAGE_COUNT;
+    assert( !launcher_settings_write( &kv, &settings ) );
     load_text( &kv, "touch-magnifier-delay=99999\ntouch-magnifier-zoom=9\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.touch_magnifier_delay == TOUCH_LOUPE_DELAY_DEFAULT_MS );

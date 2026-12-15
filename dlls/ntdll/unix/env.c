@@ -827,6 +827,19 @@ static void init_locale(void)
         if (preferred_langs) CFRelease( preferred_langs );
     }
 #endif
+#ifdef __SWITCH__
+    {
+        /* newlib has no locale but C: the runtime asks the console, or takes
+         * the program's own setting (runtime.c). */
+        extern const char *wine_nx_windows_locale(void) __attribute__((weak));
+
+        if (&wine_nx_windows_locale)
+        {
+            if (!system_locale[0]) snprintf( system_locale, sizeof(system_locale), "%s", wine_nx_windows_locale() );
+            if (!user_locale[0]) snprintf( user_locale, sizeof(user_locale), "%s", wine_nx_windows_locale() );
+        }
+    }
+#endif
 
     if ((header = read_nls_file( "locale.nls" )))
     {

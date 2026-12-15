@@ -506,6 +506,7 @@ static enum launcher_d3d_renderer runtime_d3d;
 static enum dxvk_source runtime_dxvk_source;
 static int runtime_fex;
 static int runtime_four_cores;
+static int runtime_language;  /* of console_languages */
 static int runtime_dxvk_hud;
 static char runtime_vkd3d_version[32];
 static char runtime_dxvk_version[32];
@@ -3933,6 +3934,33 @@ static unsigned long long runtime_title_id( void )
     return id;
 }
 
+static const char *windows_locale = "en-US";
+
+/* The Windows locale Wine starts with (init_locale, dlls/ntdll/unix/env.c). */
+const char *wine_nx_windows_locale(void)
+{
+    return windows_locale;
+}
+
+static void runtime_choose_locale( int language )
+{
+    u64 code = 0;
+
+    if (!language && R_SUCCEEDED(setInitialize()))
+    {
+        if (R_FAILED(setGetSystemLanguage( &code ))) code = 0;
+        setExit();
+    }
+    {
+        char name[sizeof(code) + 1] = {0};
+
+        memcpy( name, &code, sizeof(code) );
+        windows_locale = console_language_locale( language, name );
+        log_line( "[NLS] Windows locale %s, %s%s", windows_locale, language ? "from the program's settings"
+                                                                          : "for the console's language ", name );
+    }
+}
+
 static void runtime_boost_thread_limit(void)
 {
     if (appletGetAppletType() != AppletType_Application || R_FAILED(pmshellInitialize())) return;
@@ -4323,6 +4351,7 @@ int main( int argc, char **argv )
         runtime_vkd3d_version[0] = 0;
         runtime_dxvk_version[0] = 0;
         wine_nx_lazy_file_views = 0;
+        runtime_language = 0;
         if (target[1] != ':' &&
             launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
             launcher_kv_load( &kv, settings_path ))
@@ -4330,6 +4359,7 @@ int main( int argc, char **argv )
             launcher_settings_read( &kv, &settings );
             horizon_fast_sync_enabled = settings.fast_sync;
             wine_nx_lazy_file_views = settings.lazy_file_views;
+            runtime_language = settings.language;
 #ifdef WINE_NX_FEX
             runtime_fex = settings.fex;
 #endif
@@ -4428,6 +4458,7 @@ int main( int argc, char **argv )
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
     runtime_boost_thread_limit();
+    runtime_choose_locale( runtime_language );
     log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     log_line( "[SDCACHE] %s", sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all"
