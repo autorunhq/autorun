@@ -2045,17 +2045,6 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
      * Format expected: "<argv[0]> <args...>" — a full Win32 command line.
      * If present, use it verbatim as CommandLine so curl etc. see args via
      * GetCommandLineA/W. Otherwise use the quoted executable path. */
-    {
-        char input_path[768];
-        struct launcher_kv kv;
-        int loaded = target[1] == ':' ?
-            input_profile_global( RUNTIME_DIR, wine_nx_swkbd_auto_enabled, &wine_nx_input_profile,
-                                  &kv, input_path, sizeof(input_path) ) :
-            input_profile_program( RUNTIME_DIR, target, wine_nx_swkbd_auto_enabled,
-                                   &wine_nx_input_profile, &kv, input_path, sizeof(input_path) );
-        if (!loaded) log_line( "[INPUT] could not read controller settings" );
-        wine_nx_swkbd_auto_enabled = wine_nx_input_profile.keyboard_auto;
-    }
     /* Its own Box64 options, read when its first x86 code runs: SPEED2.box64.txt. */
     {
         extern char wine_nx_box64_options_path[] __attribute__((weak));
@@ -3953,6 +3942,22 @@ const char *wine_nx_windows_locale(void)
     return windows_locale;
 }
 
+/* Before the registry is first read, which lists the controller only for a
+ * program that has one (hid_gamepad.c). */
+static void runtime_load_controls( const char *target )
+{
+    char path[768];
+    struct launcher_kv kv;
+    int loaded = target[1] == ':' ?
+        input_profile_global( RUNTIME_DIR, wine_nx_swkbd_auto_enabled, &wine_nx_input_profile,
+                              &kv, path, sizeof(path) ) :
+        input_profile_program( RUNTIME_DIR, target, wine_nx_swkbd_auto_enabled,
+                               &wine_nx_input_profile, &kv, path, sizeof(path) );
+
+    if (!loaded) log_line( "[INPUT] could not read controller settings" );
+    wine_nx_swkbd_auto_enabled = wine_nx_input_profile.keyboard_auto;
+}
+
 static void runtime_choose_locale( int language )
 {
     u64 code = 0;
@@ -4470,6 +4475,7 @@ int main( int argc, char **argv )
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
     runtime_boost_thread_limit();
     runtime_choose_locale( runtime_language );
+    runtime_load_controls( target );
     log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     log_line( "[SDCACHE] %s", sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all"
