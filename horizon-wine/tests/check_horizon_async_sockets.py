@@ -236,6 +236,7 @@ static unsigned int horizon_server_queue_user_apc_locked( struct horizon_server_
 
 static void horizon_async_finish_locked( struct horizon_async *async, unsigned int status,
                                          unsigned long long total );
+static void horizon_server_device_signal_locked( unsigned int handle, int signaled ) { assert( 0 ); }
 
 #define calloc test_calloc
 @FUNCTIONS@

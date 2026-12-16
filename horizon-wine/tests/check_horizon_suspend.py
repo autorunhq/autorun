@@ -402,7 +402,6 @@ static TEB teb;
 #undef NtCurrentTeb
 #define NtCurrentTeb() (&teb)
 static int horizon_suspend_pending, waits;
-static BOOL is_arm64ec(void) { return TRUE; }
 static void wait_suspend(CONTEXT *context) {
     assert(!horizon_suspend_pending);
     assert(context->Pc == 0x12345678);

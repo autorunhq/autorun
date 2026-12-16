@@ -37,7 +37,7 @@ struct horizon_server_request_header { int req; unsigned request_size, reply_siz
 struct horizon_server_reply_header { unsigned error, reply_size; };
 #include "horizon_completion.h"
 enum { HORIZON_SERVER_OBJECT_THREAD, HORIZON_SERVER_OBJECT_FILE, HORIZON_SERVER_OBJECT_TIMER,
-       HORIZON_SERVER_OBJECT_MSG_QUEUE };
+       HORIZON_SERVER_OBJECT_MSG_QUEUE, HORIZON_SERVER_OBJECT_DEVICE };
 struct horizon_user_apc { struct horizon_user_apc *next; };
 struct horizon_server_object {
     unsigned id, refs, queue_tid;
@@ -49,7 +49,9 @@ struct horizon_server_object {
     void *reg_key;
     char *file_name, *dir_mask, *name, *mapping_version;
     void *frozen_context, *held_contexts;
+    void *device_file;
 };
+static void wine_nx_hid_close(void *file) { (void)file; assert(0); }
 static void horizon_server_publish_hooks_locked(struct horizon_msgq *queue) { (void)queue; }
 static void horizon_file_locks_release_locked(struct horizon_server_object *o) { (void)o; }
 static void horizon_server_free_dir_names(struct horizon_server_object *o) { (void)o; }

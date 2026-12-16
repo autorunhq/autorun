@@ -51,7 +51,7 @@ fixture = r'''
 #define FILE_WRITE_DATA 0x0002
 #define FILE_APPEND_DATA 0x0004
 enum { HORIZON_SERVER_OBJECT_FILE = 1, HORIZON_SERVER_OBJECT_MAPPING, HORIZON_SERVER_OBJECT_SOCK,
-       HORIZON_SERVER_OBJECT_NAMED_PIPE };
+       HORIZON_SERVER_OBJECT_NAMED_PIPE, HORIZON_SERVER_OBJECT_DEVICE };
 
 struct horizon_server_request_header { unsigned int req, request_size, reply_size; };
 struct horizon_server_reply_header { unsigned int error, reply_size; };

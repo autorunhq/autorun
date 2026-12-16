@@ -13,7 +13,7 @@ horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
 
 
 start = horizon.index('static int horizon_null_open_r(')
-body = horizon[start:horizon.index('static int horizon_server_handle_open_file_object(', start)]
+body = horizon[start:horizon.index('static unsigned int horizon_server_open_device(', start)]
 
 fixture = r'''
 #include <assert.h>
