@@ -40,7 +40,9 @@ runtime; the full package now ships the Mesa 26 one.
 
 ## What is in place
 
-- **x86 and x86-64 execution.** `dlls/winebox64` is the WoW64 CPU DLL, while
+- **x86 and x86-64 execution.** FEX (FEX-2612.1 with `horizon-wine/fex/horizon.patch`,
+  built by the DLL repository) runs programs unless their settings say Box64
+  (v0.4.5-2). `dlls/winebox64` is the WoW64 CPU DLL, while
   `dlls/winebox64ec` connects AMD64 Wine code to ARM64EC. Both use Box64's
   ARM64 dynarec with separate writable and executable code mappings, as Horizon
   requires, including Box64's call/return optimization. System calls and unix
@@ -73,7 +75,16 @@ runtime; the full package now ships the Mesa 26 one.
   (`horizon-wine/mesa`), can still be built.
 - **Audio.** `winenxaudio.drv` plays through audout, for mmdevapi and DirectSound.
 - **Input.** The touchscreen, the controller as a mouse or as a keyboard with
-  per-game mappings, and XInput, which sees player 1 as an Xbox 360 controller.
+  per-game mappings, and as an Xbox 360 controller: XInput asks the runtime for
+  it (`source/xinput_unix.c`), and DirectInput, Windows.Gaming.Input and
+  programs that use `hid.dll` find it among the HID devices, which the
+  in-process server keeps (`source/hid_gamepad.c`). Turning the controller can
+  aim, as the mouse or the right stick (`source/gyro.c`).
+- **Movies.** winegstreamer's splitters and decoders are on FFmpeg 7.1
+  (`source/media_parser.c`, `media_unix.c`, `cmake/Media.cmake`): ASF, AVI, MPEG
+  and MP4 files through DirectShow, Windows Media and Media Foundation.
+- **Language.** Windows starts in the console's language, or in the one the
+  program's settings name (`source/console_language.h`).
 - **On-screen keyboard.** `source/osk.c` is a keyboard drawn over the program
   that sends virtual keys one at a time, with scan codes, through the display
   driver (Minus + right stick, or `NtUserShowSoftwareKeyboard` / a text field
@@ -292,7 +303,8 @@ changes, and fails if the pinned text moves.
   program on a card: the MP3 decoder under Drivers32 and DllRegisterServer for
   the DirectShow and DMO DLLs, which lay out their own filter data. The
   program waits in `run-next.txt` and starts when the runtime starts again; the
-  mark is `registry/components-1.done`, so a reset registry runs it again.
+  mark is `registry/components-2.done`, so a reset registry runs it again, and so
+  does a build that adds a step and raises the number.
 - A 32-bit address space leaves a program about 2 GiB of addresses and caps the
   whole process at 2 GiB of memory.
 - AMD64 programs require the 39-bit application forwarder and remain
@@ -308,8 +320,10 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | Project | Authors | License | Used for |
 |---|---|---|---|
 | [Wine](https://www.winehq.org) | The Wine project authors | LGPL-2.1-or-later | The Windows API, loader, WoW64, and the Direct3D, OpenGL and Vulkan layers; this repository is a Wine fork |
-| [Carafe](https://github.com/carafe-nx/carafe) | Aleksandr Semenenko, Edin and contributors | LGPL-2.1-or-later (its patches to Autorun) | Window hooks, child windows, emulated display modes, the mouse, file names, and other fixes to the runtime; each commit names the patch it comes from |
+| [Carafe](https://github.com/carafe-nx/carafe) | Aleksandr Semenenko, Edin and contributors | LGPL-2.1-or-later (its patches to Autorun) | Window hooks, child windows, emulated display modes, the mouse, file names, stopping and ending threads, the server's threads, the HID gamepad, gyro aiming (YigitBudur), the movie parser, and other fixes to the runtime; each commit names the patch it comes from |
 | [Box64](https://github.com/ptitSeb/box64) | ptitSeb and contributors | MIT | x86 and x86-64 execution through its interpreter and ARM64 dynarec (`horizon-wine/vendor/box64`) |
+| [FEX](https://github.com/FEX-Emu/FEX) | Ryan Houdek and contributors | MIT | x86 and x86-64 execution, for programs that are not set to Box64 (`horizon-wine/fex`) |
+| [FFmpeg](https://ffmpeg.org) | The FFmpeg developers | LGPL-2.1-or-later | Demuxing and decoding movies and sound (`horizon-wine/vendor/ffmpeg`) |
 | [DXVK](https://github.com/doitsujin/dxvk) | Philip Rebohle, Joshua Ashton, Robin Kertels, Jeffrey Ellison and contributors | zlib/libpng | Direct3D over Vulkan, for programs set to `d3d=dxvk` |
 | [Mesa](https://mesa3d.org) | The Mesa authors | MIT (mostly) | OpenGL through nvc0 and Vulkan through NVK |
 | [mesa-switch](https://github.com/danfromtico/mesa-switch) | danfromtico, NaGaa95 and contributors | Mesa's licenses | The Switch port of Mesa 26 (nvc0 and NVK) that the runtime links |

@@ -3613,9 +3613,9 @@ static void release_thread_local_pages( void )
  * once before the first program on a card, and again when a build raises the
  * version. The mark is kept with the registry it wrote to, so a card whose
  * registry was reset runs it again. */
-#define COMPONENTS_VERSION 1
+#define COMPONENTS_VERSION 2
 #define COMPONENTS_SETUP   WINE_NX_RUNTIME_WINDOWS "/autorun-setup.exe"
-#define COMPONENTS_DONE    WINE_NX_RUNTIME_ROOT "/registry/components-1.done"
+#define COMPONENTS_DONE    WINE_NX_RUNTIME_ROOT "/registry/components-2.done"
 static int runtime_components_run;
 /* The program this runtime started, for game_fixes_finish when it ends. */
 static char runtime_program[512];

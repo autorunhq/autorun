@@ -518,6 +518,29 @@ static void test_failures(const char *path, const char *junk)
     assert(start(&p, junk, 0) == E_FAIL && !stream_count(&p));
     stop(&p);
 
+    /* A picture in a codec that is not there: it is for another splitter, not a
+     * movie of sound alone. */
+    {
+        char *text;
+        long size;
+        int codecs = 0;
+
+        assert((file = fopen(path, "rb")));
+        fseek(file, 0, SEEK_END);
+        size = ftell(file);
+        rewind(file);
+        assert((text = malloc(size)) && fread(text, 1, size, file) == size);
+        fclose(file);
+        for (i = 0; i + 4 <= size; i++)
+            if (!memcmp(text + i, "FMP4", 4)) { memcpy(text + i, "XYZ1", 4); codecs++; }
+        assert(codecs == 2 && (file = fopen(junk, "wb")) && fwrite(text, 1, size, file) == size);
+        fclose(file);
+        free(text);
+        memset(&p, 0, sizeof(p));
+        assert(start(&p, junk, 0) == E_FAIL && !stream_count(&p));
+        stop(&p);
+    }
+
     for (i = 1; i < 8; i++)
     {
         memset(&p, 0, sizeof(p));

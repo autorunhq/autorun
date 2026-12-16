@@ -156,7 +156,9 @@ The touchscreen works everywhere too.
 - pick how its graphics are drawn (Wine's Direct3D or DXVK), how a picture
   smaller than the screen is enlarged (FSR 1.0, or whole-pixel steps for pixel
   art), and **Frame Generation**;
-- pick the CPU translator (FEX or Box64), and give it its own controls.
+- pick the CPU translator (FEX or Box64), and give it its own controls;
+- pick its language. Games start in the console's language; one that has no files
+  for it may want English, and an old Japanese game needs Japanese.
 
 **Settings (−)**: show hidden games, the controls every game uses by default,
 a [SteamGridDB](https://www.steamgriddb.com) API key for artwork, returning to
@@ -186,8 +188,11 @@ Out of the box the controller works as a mouse and keyboard:
 Every button can be changed: **Settings -> Game defaults -> Controls** for all
 games, or a game's options (**Y**) -> **Controls** for that game alone. Each
 stick, the d-pad and the touchscreen can move the mouse or send the arrow keys
-or W A S D. Games with controller support see an Xbox 360 controller, through
-XInput or DirectInput.
+or W A S D. Games with controller support see an Xbox 360 controller.
+
+**Gyro aiming**, in the same place, aims by turning the controller or the
+console: as the mouse, or as the right stick in controller mode. It can be on
+all the time, or only while a button is held.
 
 **Hold + and − together for a second** to close a game.
 
@@ -258,6 +263,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | [Carafe](https://github.com/carafe-nx/carafe) | LGPL-2.1-or-later | Fixes to the runtime: windows, hooks, the mouse and files |
 | [FEX](https://github.com/FEX-Emu/FEX) | MIT | Running 32-bit and 64-bit x86 code |
 | [Box64](https://github.com/ptitSeb/box64) (ptitSeb and contributors) | MIT | Running 32-bit x86 code |
+| [FFmpeg](https://ffmpeg.org) | LGPL-2.1-or-later | The movies and music of games |
 | [DXVK](https://github.com/doitsujin/dxvk) | zlib/libpng | Direct3D 8 to 11 over Vulkan |
 | [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton) | LGPL-2.1-or-later | Direct3D 12 over Vulkan |
 | [Mesa](https://mesa3d.org) and [mesa-switch](https://github.com/danfromtico/mesa-switch) | MIT (mostly) | OpenGL and Vulkan on the Switch's GPU |

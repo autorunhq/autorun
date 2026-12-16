@@ -12,7 +12,9 @@
  * - DirectShow and DirectX Media Objects, registered as regsvr32 would: each
  *   DLL's DllRegisterServer writes its filters and categories, which only it
  *   knows how to lay out. devenum goes first, since the filter mapper quartz
- *   registers through is devenum's; a DLL that is not staged is skipped.
+ *   registers through is devenum's; winegstreamer's filter is the one that
+ *   opens and decodes most movies (source/media_parser.c). A DLL that is not
+ *   staged is skipped.
  *
  * Each step is reported to autorun_runtime.log as an [AUTORUN SETUP] line; the
  * exit code is 0 when every step that matters worked. */
@@ -121,15 +123,15 @@ void __stdcall start(void)
     /* devenum's filter mapper first, then what registers filters through it. */
     static const WCHAR *const dlls[] =
     {
-        L"devenum.dll", L"quartz.dll", L"msdmo.dll", L"qasf.dll", L"qcap.dll", L"qedit.dll",
-        L"amstream.dll", L"dsdmo.dll", L"mciqtz32.dll",
+        L"devenum.dll", L"quartz.dll", L"winegstreamer.dll", L"msdmo.dll", L"qasf.dll", L"qcap.dll",
+        L"qedit.dll", L"amstream.dll", L"dsdmo.dll", L"mciqtz32.dll",
     };
     static const WCHAR drivers32[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32";
     BOOL ok = TRUE;
     HRESULT hr;
     unsigned int i;
 
-    report( "start", NULL, "version", 1 );
+    report( "start", NULL, "version", 2 );
     ok &= set_string( HKEY_LOCAL_MACHINE, drivers32, L"msacm.l3acm", L"l3codeca.acm" );
 
     hr = OleInitialize( NULL );

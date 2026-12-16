@@ -18,14 +18,11 @@
 
 #include "quartz_private.h"
 
+/* Not winegstreamer's: that has formats only for the codecs it knows, and what it
+ * knows its own filter has opened before this one is asked. What comes here is in
+ * a codec the game brings, which has to get the stream as it is in the file. */
 HRESULT avi_splitter_create(IUnknown *outer, IUnknown **out)
 {
-    static const GUID CLSID_wg_avi_splitter = {0x272bfbfb,0x50d0,0x4078,{0xb6,0x00,0x1e,0x95,0x9c,0x30,0x13,0x37}};
-    HRESULT hr;
-
-    if (SUCCEEDED(hr = CoCreateInstance(&CLSID_wg_avi_splitter, outer, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)out)))
-        return hr;
-    /* Without winegstreamer, as where there is no GStreamer, read AVI files ourselves. */
     return native_avi_splitter_create(outer, out);
 }
 

@@ -829,6 +829,9 @@ static BOOL parser_create_streams(struct media_parser *p)
         if (!parser_init_stream(p, s, st))
         {
             parser_free_stream(s);
+            /* Left to another splitter, whose decoders may know it: a movie with
+             * no picture is not one. */
+            if (type == AVMEDIA_TYPE_VIDEO) return FALSE;
             continue;
         }
         st->discard = AVDISCARD_DEFAULT;

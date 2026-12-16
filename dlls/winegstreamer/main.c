@@ -1090,10 +1090,14 @@ static const REGFILTERPINS2 reg_decodebin_parser_pins[3] =
     },
 };
 
+/* Before quartz's splitters, each for one kind of file, where Wine has it after
+ * them: they leave the video to decoder filters that Autorun has only some of,
+ * and a graph that finds none plays the sound and shows nothing. This one
+ * decodes what it opens, and does not open what it cannot decode. */
 static const REGFILTER2 reg_decodebin_parser =
 {
     .dwVersion = 2,
-    .dwMerit = MERIT_NORMAL - 1,
+    .dwMerit = MERIT_NORMAL + 1,
     .cPins2 = 3,
     .rgPins2 = reg_decodebin_parser_pins,
 };
