@@ -12,6 +12,7 @@
 #include "mfapi.h"
 #include "mferror.h"
 #include "../../dlls/winegstreamer/unixlib.h"
+#include "media_parser.h"
 
 #define PACKET_LIMIT 16
 static const AVRational media_time_base = {1, 10000000};
@@ -546,7 +547,15 @@ static NTSTATUS wow64_read(void *args)
     [unix_wg_transform_notify_qos] = media_init
 
 const unixlib_entry_t wine_nx_media_unix_funcs[] =
-{ MEDIA_TABLE(media_create, media_get_type, media_set_type, media_push, media_read) };
+{
+    MEDIA_TABLE(media_create, media_get_type, media_set_type, media_push, media_read),
+    MEDIA_PARSER_TABLE(media_parser_),
+    [unix_wg_parser_stream_notify_qos] = media_init
+};
 const unixlib_entry_t wine_nx_media_wow64_unix_funcs[] =
-{ MEDIA_TABLE(wow64_create, wow64_get_type, wow64_set_type, wow64_push, wow64_read) };
+{
+    MEDIA_TABLE(wow64_create, wow64_get_type, wow64_set_type, wow64_push, wow64_read),
+    MEDIA_PARSER_TABLE(media_parser_wow64_),
+    [unix_wg_parser_stream_notify_qos] = media_init
+};
 const unsigned int wine_nx_media_unix_count = unix_wg_funcs_count;
