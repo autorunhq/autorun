@@ -89,15 +89,20 @@ static void nxdrv_trace_hot( const char *fmt, int a, int b, int c, int d );
  * controller and presents; ProcessEvents sends the input from a Wine thread. */
 static void *wine_nx_input_thread( void *arg )
 {
+    extern int wine_nx_hid_poll(void) __attribute__((weak));  /* horizon-wine/source/hid_gamepad.c */
+
     (void)arg;
     while (!__atomic_load_n( &wine_nx_input_thread_quit, __ATOMIC_ACQUIRE ))
     {
         unsigned int buttons;
-        int x, y;
+        int x, y, wait;
 
         wine_nx_pointer_poll( &x, &y, &buttons );
         wine_nx_fb_present();
-        usleep( 16000 );
+        /* A program reading the controller as a HID device gets its reports from
+         * here, at the 250 Hz an Xbox pad is read at. */
+        for (wait = 16000; wait > 0 && &wine_nx_hid_poll && wine_nx_hid_poll(); wait -= 4000) usleep( 4000 );
+        if (wait > 0) usleep( wait );
     }
     __atomic_store_n( &wine_nx_input_thread_ended, 1, __ATOMIC_RELEASE );
     return NULL;

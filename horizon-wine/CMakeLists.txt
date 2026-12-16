@@ -638,6 +638,9 @@ add_executable(wine-nx-runtime
     source/audio_unix.c
     source/wma_unix.c
     source/xinput_unix.c
+    source/hid_gamepad.c
+    source/hid_parser.c
+    ../dlls/winebus.sys/hid.c
     source/thread_profile.c
     source/compositor.c
     source/osk.c

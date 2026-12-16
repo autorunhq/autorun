@@ -282,6 +282,53 @@ static void horizon_registry_signal( void *event )
     if (!--object->refs) horizon_server_free_object( object );
 }
 
+static void horizon_registry_set_volatile( struct horizon_reg_key *key )
+{
+    unsigned int i;
+
+    key->flags |= HORIZON_REG_FLAG_VOLATILE;
+    for (i = 0; i < key->subkey_count; i++) horizon_registry_set_volatile( key->subkeys[i] );
+}
+
+/* The controller as the Plug and Play manager would list it: two HID devices,
+ * as winexinput.sys makes of an Xbox pad (horizon-wine/source/hid_gamepad.c),
+ * each with the interface SetupAPI finds it by. Nothing of them is saved. */
+static void horizon_registry_add_gamepad( struct horizon_reg_key *machine )
+{
+#define HID_DEVICE(id, class) \
+    "[System\\\\CurrentControlSet\\\\Enum\\\\HID\\\\VID_045E&PID_028E&" id "\\\\0000]\n" \
+    "\"Class\"=\"HIDClass\"\n" \
+    "\"ClassGUID\"=\"{745a17a0-74d3-11d0-b6fe-00a0c90f57da}\"\n" \
+    "\"DeviceDesc\"=\"Controller (XBOX 360 For Windows)\"\n" \
+    "\"HardwareID\"=str(7):\"HID\\\\VID_045E&PID_028E&" id "\\0\"\n" \
+    "[System\\\\CurrentControlSet\\\\Control\\\\DeviceClasses\\\\" class "\\\\##?#HID#VID_045E&PID_028E&" id "#0000#" class "]\n" \
+    "\"DeviceInstance\"=\"HID\\\\VID_045E&PID_028E&" id "\\\\0000\"\n" \
+    "[System\\\\CurrentControlSet\\\\Control\\\\DeviceClasses\\\\" class "\\\\##?#HID#VID_045E&PID_028E&" id "#0000#" class "\\\\#]\n" \
+    "\"SymbolicLink\"=\"\\\\\\\\?\\\\HID#VID_045E&PID_028E&" id "#0000#" class "\"\n" \
+    "[System\\\\CurrentControlSet\\\\Control\\\\DeviceClasses\\\\" class "\\\\##?#HID#VID_045E&PID_028E&" id "#0000#" class "\\\\#\\\\Control]\n" \
+    "\"Linked\"=dword:00000001\n"
+#define HID_DEVICE_KEYS(id, class) \
+    "System\\CurrentControlSet\\Enum\\HID\\VID_045E&PID_028E&" id, \
+    "System\\CurrentControlSet\\Control\\DeviceClasses\\" class "\\##?#HID#VID_045E&PID_028E&" id "#0000#" class
+#define GUID_HID    "{4d1e55b2-f16f-11cf-88cb-001111000030}"
+#define GUID_XINPUT "{6c53d5fd-6480-440f-b618-476750c5e1a6}"  /* Wine's, for &XI_ */
+    static const char text[] = "WINE REGISTRY Version 2\n" HID_DEVICE( "IG_00", GUID_HID ) HID_DEVICE( "XI_00", GUID_XINPUT );
+    static const char *const keys[] = { HID_DEVICE_KEYS( "IG_00", GUID_HID ), HID_DEVICE_KEYS( "XI_00", GUID_XINPUT ) };
+    extern int wine_nx_hid_gamepad_available(void) __attribute__((weak));
+    struct horizon_reg_key *key;
+    unsigned int i, errors;
+
+    if (!wine_nx_hid_gamepad_available || !wine_nx_hid_gamepad_available()) return;
+    horizon_reg_load( &horizon_registry, machine, text, sizeof(text) - 1, &errors );
+    /* The keys above these two are others' as well, win32u's monitors for one. */
+    for (i = 0; i < ARRAY_SIZE(keys); i++)
+        if ((key = horizon_reg_create_ascii( &horizon_registry, machine, keys[i] ))) horizon_registry_set_volatile( key );
+#undef GUID_XINPUT
+#undef GUID_HID
+#undef HID_DEVICE_KEYS
+#undef HID_DEVICE
+}
+
 static unsigned int horizon_registry_init(void)
 {
     struct horizon_reg_key *machine, *user;
@@ -343,6 +390,7 @@ static unsigned int horizon_registry_init(void)
     horizon_registry_move_hives( HORIZON_REGISTRY_DIR );
     horizon_registry_load_hive( machine, HORIZON_REGISTRY_SUBDIR "system.reg" );
     horizon_registry_load_hive( user, HORIZON_REGISTRY_SUBDIR "user.reg" );
+    horizon_registry_add_gamepad( machine );
     horizon_registry_hives[0] = machine;
     horizon_registry_hives[1] = user;
     memset( horizon_registry_generation, 0, sizeof(horizon_registry_generation) );

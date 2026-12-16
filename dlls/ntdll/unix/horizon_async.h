@@ -41,6 +41,7 @@
 #define HORIZON_ASYNC_ACCEPT      1  /* accept(): the server makes a new socket */
 #define HORIZON_ASYNC_ACCEPT_INTO 2  /* AcceptEx: the server accepts into the socket given */
 #define HORIZON_ASYNC_PIPE_LISTEN 3
+#define HORIZON_ASYNC_DEVICE_READ 4  /* a read of a device: its driver says when there is something */
 
 #define HORIZON_ASYNC_STATUS_ALERTED   0x00000101u  /* the operation is to be done now */
 #define HORIZON_ASYNC_STATUS_CANCELLED 0xc0000120u
@@ -90,7 +91,7 @@ struct horizon_async
     int kind;
     unsigned int accept_into;  /* the socket accepted into (AcceptEx) */
     int accepted;              /* AcceptEx has its connection and waits for the first data */
-    unsigned int recv_len, local_len, out_size;
+    unsigned int recv_len, local_len, out_size;  /* a device read: recv_len is the size of out */
     unsigned char *out;        /* what get_async_result hands back */
     unsigned int out_status;
     unsigned int out_info;     /* the status block's Information: bytes received */
@@ -220,13 +221,15 @@ static inline int horizon_async_any_stale( const struct horizon_async_list *list
 }
 
 /* Whether any is waiting for its socket, which the poller then watches
- * closely. */
+ * closely. A read waiting on a device is no socket's, and can wait for as long
+ * as the program runs. */
 static inline int horizon_async_any_queued( const struct horizon_async_list *list )
 {
     struct horizon_async *async;
 
     for (async = list->head; async; async = async->next)
-        if (async->state == HORIZON_ASYNC_QUEUED || async->state == HORIZON_ASYNC_READY) return 1;
+        if ((async->state == HORIZON_ASYNC_QUEUED && async->kind != HORIZON_ASYNC_DEVICE_READ) ||
+            async->state == HORIZON_ASYNC_READY) return 1;
     return 0;
 }
 

@@ -12,6 +12,7 @@
 #include "wine/unixlib.h"
 #include "../../dlls/xinput1_3/nx_pad.h"
 #include "input_profile.h"
+#include "hid_gamepad.h"
 
 extern struct input_profile wine_nx_input_profile;
 extern uint64_t wine_nx_input_swallowed;
@@ -34,13 +35,19 @@ static int pad_ready;
 static XINPUT_GAMEPAD last_gamepad;
 static DWORD packet;
 
-static NTSTATUS nx_xinput_get_state_unix( void *args )
+int wine_nx_xinput_presented(void)
 {
-    struct nx_xinput_state_params *params = args;
+    return wine_nx_input_profile.mode != INPUT_KEYBOARD_MOUSE;
+}
+
+/* The pad as the program has it: the settings applied, for XInput and for the
+ * HID device (hid_gamepad.c) alike. */
+static void nx_xinput_read( struct nx_xinput_state_params *params )
+{
     XINPUT_GAMEPAD gamepad;
 
     params->connected = 0;
-    if (params->index || wine_nx_input_profile.mode == INPUT_KEYBOARD_MOUSE) return STATUS_SUCCESS;
+    if (params->index || !wine_nx_xinput_presented()) return;
     pthread_mutex_lock( &pad_mutex );
     if (!pad_ready)
     {
@@ -73,6 +80,20 @@ static NTSTATUS nx_xinput_get_state_unix( void *args )
         params->state.Gamepad = gamepad;
     }
     pthread_mutex_unlock( &pad_mutex );
+}
+
+int wine_nx_xinput_player( XINPUT_GAMEPAD *gamepad )
+{
+    struct nx_xinput_state_params params = { .index = 0 };
+
+    nx_xinput_read( &params );
+    if (params.connected) *gamepad = params.state.Gamepad;
+    return params.connected;
+}
+
+static NTSTATUS nx_xinput_get_state_unix( void *args )
+{
+    nx_xinput_read( args );
     return STATUS_SUCCESS;
 }
 

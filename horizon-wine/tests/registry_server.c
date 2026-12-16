@@ -100,6 +100,8 @@ static FILE *checked_fopen(const char *path, const char *mode)
 #define fopen checked_fopen
 #define rename horizon_rename
 #include "../../dlls/ntdll/unix/horizon_registry_server.h"
+static int gamepad;
+int wine_nx_hid_gamepad_available( void ) { return gamepad; }
 /* The runtime's log; macOS will not link a weak reference nothing defines. */
 int wine_nx_runtime_verbose;
 void wine_nx_runtime_trace( const char *msg ) { (void)msg; }
@@ -434,6 +436,56 @@ static void test_session_key(void)
     puts("Registry session: transient values and existing persisted values preserved");
 }
 
+/* The HID devices of the controller (hid_gamepad.c), listed for SetupAPI as on
+ * Windows while the program runs, and never saved. */
+static void test_gamepad(void)
+{
+    static const unsigned short instance[] = u"System\\CurrentControlSet\\Enum\\HID\\VID_045E&PID_028E&IG_00\\0000";
+    static const unsigned short instance_xi[] = u"System\\CurrentControlSet\\Enum\\HID\\VID_045E&PID_028E&XI_00\\0000";
+    static const unsigned short hid[] = u"System\\CurrentControlSet\\Control\\DeviceClasses\\"
+        "{4d1e55b2-f16f-11cf-88cb-001111000030}\\##?#HID#VID_045E&PID_028E&IG_00#0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    static const unsigned short hid_link[] = u"System\\CurrentControlSet\\Control\\DeviceClasses\\"
+        "{4d1e55b2-f16f-11cf-88cb-001111000030}\\##?#HID#VID_045E&PID_028E&IG_00#0000#{4d1e55b2-f16f-11cf-88cb-001111000030}\\#";
+    static const unsigned short hid_control[] = u"System\\CurrentControlSet\\Control\\DeviceClasses\\"
+        "{4d1e55b2-f16f-11cf-88cb-001111000030}\\##?#HID#VID_045E&PID_028E&IG_00#0000#{4d1e55b2-f16f-11cf-88cb-001111000030}\\#\\Control";
+    static const unsigned short xinput_link[] = u"System\\CurrentControlSet\\Control\\DeviceClasses\\"
+        "{6c53d5fd-6480-440f-b618-476750c5e1a6}\\##?#HID#VID_045E&PID_028E&XI_00#0000#{6c53d5fd-6480-440f-b618-476750c5e1a6}\\#";
+    static const unsigned short monitors[] = u"System\\CurrentControlSet\\Control\\DeviceClasses\\{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    static const unsigned short device_id[] = u"HID\\VID_045E&PID_028E&IG_00\\0000", hardware[] = u"HID\\VID_045E&PID_028E&IG_00\0";
+    static const unsigned short link[] = u"\\\\?\\HID#VID_045E&PID_028E&IG_00#0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    static const unsigned short xi_link[] = u"\\\\?\\HID#VID_045E&PID_028E&XI_00#0000#{6c53d5fd-6480-440f-b618-476750c5e1a6}";
+    static const unsigned short class_guid[] = u"{745a17a0-74d3-11d0-b6fe-00a0c90f57da}";
+    static char text[65536];
+    unsigned int one = 1;
+    char path[512];
+
+#define NAME(s) u"" s, sizeof(u"" s) - 2
+#define SZ(s) HORIZON_REG_SZ, s, sizeof(s)
+    reload();
+    assert(!key_exists(instance, sizeof(instance) - 2) && !key_exists(hid, sizeof(hid) - 2));
+    gamepad = 1;
+    reload();
+    check_value(machine_key(), instance, sizeof(instance) - 2, NAME("ClassGUID"), SZ(class_guid));
+    check_value(machine_key(), instance, sizeof(instance) - 2, NAME("HardwareID"), HORIZON_REG_MULTI_SZ, hardware, sizeof(hardware));
+    check_value(machine_key(), hid, sizeof(hid) - 2, NAME("DeviceInstance"), SZ(device_id));
+    check_value(machine_key(), hid_link, sizeof(hid_link) - 2, NAME("SymbolicLink"), SZ(link));
+    check_value(machine_key(), hid_control, sizeof(hid_control) - 2, NAME("Linked"), HORIZON_REG_DWORD, &one, 4);
+    check_value(machine_key(), xinput_link, sizeof(xinput_link) - 2, NAME("SymbolicLink"), SZ(xi_link));
+    assert(key_exists(instance_xi, sizeof(instance_xi) - 2));
+    /* The keys above theirs are ordinary: win32u lists the monitors in them. */
+    horizon_reg_release(&horizon_registry, create_path(monitors, sizeof(monitors) - 2, 0, NULL, 0));
+    assert(key_exists(monitors, sizeof(monitors) - 2) && horizon_registry_flush());
+    snprintf(path, sizeof(path), "%sregistry/system.reg", registry_dir);
+    read_file(path, text, sizeof(text));
+    assert(strstr(text, "{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}") && !strstr(text, "VID_045E"));
+    gamepad = 0;
+    reload();
+    assert(!key_exists(instance, sizeof(instance) - 2) && key_exists(monitors, sizeof(monitors) - 2));
+#undef SZ
+#undef NAME
+    puts("Registry devices: the gamepad is listed for SetupAPI and not saved");
+}
+
 int main(void)
 {
     unsigned int key, user, i;
@@ -481,6 +533,7 @@ int main(void)
     test_batching();
     test_machine_identity();
     test_session_key();
+    test_gamepad();
     test_save_and_load();
     puts("Registry server: protocol layouts, HKCU identity, COM/audio seeds, truncated replies, notifications and saved hives passed");
     return 0;

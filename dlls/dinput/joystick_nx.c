@@ -31,9 +31,21 @@ struct nx_joystick
 
 static const struct dinput_device_vtbl nx_joystick_vtbl;
 
+/* A runtime that shows the pad as a HID device lists it here (horizon-wine/source/hid_gamepad.c),
+ * and joystick_hid.c finds it as on Windows; one from before that does not. */
+static BOOL hid_gamepad_listed(void)
+{
+    static const WCHAR instance_key[] = L"System\\CurrentControlSet\\Enum\\HID\\VID_045E&PID_028E&IG_00\\0000";
+    HKEY key;
+
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, instance_key, 0, KEY_QUERY_VALUE, &key )) return FALSE;
+    RegCloseKey( key );
+    return TRUE;
+}
+
 static BOOL CALLBACK init_backend( INIT_ONCE *once, void *param, void **context )
 {
-    nx_backend = !__wine_init_unix_call();
+    nx_backend = !hid_gamepad_listed() && !__wine_init_unix_call();
     return TRUE;
 }
 

@@ -527,6 +527,8 @@ struct horizon_fd_queue
 #define HORIZON_REQ_REGISTER_ASYNC 132
 #define HORIZON_REQ_CANCEL_ASYNC 133
 #define HORIZON_REQ_GET_ASYNC_RESULT 134
+#define HORIZON_REQ_READ 136
+#define HORIZON_REQ_WRITE 137
 #define HORIZON_REQ_IOCTL 138
 #define HORIZON_REQ_CREATE_NAMED_PIPE 140
 #define HORIZON_REQ_SET_NAMED_PIPE_INFO 141
@@ -935,7 +937,8 @@ enum horizon_server_object_type
     HORIZON_SERVER_OBJECT_COMPLETION,
     HORIZON_SERVER_OBJECT_COMPLETION_WAIT,
     HORIZON_SERVER_OBJECT_NAMED_PIPE,
-    HORIZON_SERVER_OBJECT_NSI
+    HORIZON_SERVER_OBJECT_NSI,
+    HORIZON_SERVER_OBJECT_DEVICE
 };
 
 struct horizon_ratio
@@ -1675,6 +1678,40 @@ typedef char horizon_recv_socket_async_offset[
 typedef char horizon_send_socket_async_offset[
     offsetof( struct horizon_send_socket_request, async ) == 16 ? 1 : -1];
 typedef char horizon_ioctl_async_offset[offsetof( struct horizon_ioctl_request, async ) == 16 ? 1 : -1];
+
+/* ReadFile and WriteFile on a device, which has no descriptor. */
+struct horizon_device_io_request
+{
+    struct horizon_server_request_header header;
+    char __pad_12[4];
+    struct horizon_async_data async;
+    long long pos;
+};
+
+struct horizon_device_io_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int wait;
+    unsigned int options;
+    unsigned int size;  /* write: what was written */
+    char __pad_20[4];
+};
+
+C_ASSERT( offsetof(struct horizon_device_io_request, async) == 16 );
+C_ASSERT( offsetof(struct horizon_device_io_request, pos) == 56 );
+C_ASSERT( offsetof(struct horizon_device_io_reply, size) == 16 );
+
+/* The devices the runtime has drivers for (horizon-wine/source/hid_gamepad.c). Opening one
+ * gives a file of its own; read answers STATUS_PENDING when there is nothing to
+ * read yet, and wine_nx_device_reports is called once there may be. */
+extern void *wine_nx_hid_open( const unsigned short *name, unsigned int bytes ) __attribute__((weak));
+extern void wine_nx_hid_close( void *file ) __attribute__((weak));
+extern unsigned int wine_nx_hid_ioctl( void *file, unsigned int code, const unsigned char *in, unsigned int in_size,
+                                       unsigned char *out, unsigned int out_max, unsigned int *out_size ) __attribute__((weak));
+extern unsigned int wine_nx_hid_read( void *file, unsigned char *out, unsigned int out_max,
+                                      unsigned int *out_size ) __attribute__((weak));
+extern unsigned int wine_nx_hid_write( void *file, const unsigned char *in, unsigned int size,
+                                       unsigned int *written ) __attribute__((weak));
 typedef char horizon_get_async_result_user_offset[
     offsetof( struct horizon_get_async_result_request, user_arg ) == 16 ? 1 : -1];
 typedef char horizon_cancel_async_iosb_offset[
@@ -3447,6 +3484,7 @@ struct horizon_server_object
     unsigned int desktop_msg_window;
     struct horizon_obj_locator desktop_locator;
     struct horizon_reg_key *reg_key;
+    void *device_file;              /* what the device's driver opened */
     int std_stream;                 /* 1 stdout, 2 stderr: writes are echoed to the log */
     unsigned int queue_tid;         /* message queue object: its thread, 0 once the thread ended */
     int directory;                  /* directory object: enum horizon_object_dir */
@@ -5156,6 +5194,7 @@ static void horizon_server_free_object( struct horizon_server_object *object )
     if (!object) return;
     if (object->type == HORIZON_SERVER_OBJECT_FILE) horizon_file_locks_release_locked( object );
     if (object->type == HORIZON_SERVER_OBJECT_TIMER) horizon_server_unlink_timer_locked( object );
+    if (object->type == HORIZON_SERVER_OBJECT_DEVICE) wine_nx_hid_close( object->device_file );
     if (object->type == HORIZON_SERVER_OBJECT_THREAD)
     {
         struct horizon_server_object **ptr;
@@ -5263,7 +5302,7 @@ static unsigned int horizon_server_close_object_handle( unsigned int handle )
         horizon_server_unlink_handle_locked( entry );
         if (object) horizon_sync_notify_object_locked( object, 0 );
         /* What waits on a socket that is closed ends, as wineserver ends it. */
-        if (object && (object->type == HORIZON_SERVER_OBJECT_SOCK ||
+        if (object && (object->type == HORIZON_SERVER_OBJECT_SOCK || object->type == HORIZON_SERVER_OBJECT_DEVICE ||
                        object->type == HORIZON_SERVER_OBJECT_NAMED_PIPE) && horizon_asyncs.head &&
             horizon_async_cancel( &horizon_asyncs, handle, 0, 0, horizon_async_now(), 1 ))
             horizon_sync_notify_async_locked();
@@ -7401,6 +7440,7 @@ static int horizon_server_object_is_signaled( const struct horizon_server_object
     case HORIZON_SERVER_OBJECT_SEMAPHORE:
         return object->count > 0;
     case HORIZON_SERVER_OBJECT_TIMER:
+    case HORIZON_SERVER_OBJECT_DEVICE:
         return object->signaled;
     case HORIZON_SERVER_OBJECT_THREAD:
         return object->thread.terminated;
@@ -12586,7 +12626,8 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
               entry->object->type != HORIZON_SERVER_OBJECT_NAMED_PIPE) ||
              entry->object->file_fd == -1)
     {
-        if (entry->object->type == HORIZON_SERVER_OBJECT_FILE && entry->object->file_is_dir)
+        if ((entry->object->type == HORIZON_SERVER_OBJECT_FILE && entry->object->file_is_dir) ||
+            entry->object->type == HORIZON_SERVER_OBJECT_DEVICE)
             reply.header.error = HORIZON_STATUS_BAD_DEVICE_TYPE;
         else
             reply.header.error = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
@@ -13828,6 +13869,7 @@ static void horizon_report_async( const char *what, const struct horizon_async *
     static LONG reported;
     char message[192];
 
+    if (async->kind == HORIZON_ASYNC_DEVICE_READ) return;
     if (__atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) > 24) return;
     snprintf( message, sizeof(message), "[ASYNC] %s: socket %04x %s by %04x, status %08x%s%s",
               what, async->sock,
@@ -14091,7 +14133,7 @@ static int horizon_sock_poll_all_asyncs_locked(void)
 
     for (async = horizon_asyncs.head; async; async = async->next)
     {
-        if (async->state != HORIZON_ASYNC_QUEUED) continue;
+        if (async->state != HORIZON_ASYNC_QUEUED || async->kind == HORIZON_ASYNC_DEVICE_READ) continue;
         if (async->deadline && now >= async->deadline)
         {
             horizon_async_ready( &horizon_asyncs, async, HORIZON_STATUS_IO_TIMEOUT, now );
@@ -14615,6 +14657,27 @@ static unsigned int horizon_server_open_null_device( const struct horizon_open_f
     return HORIZON_STATUS_NO_MEMORY;
 }
 
+static unsigned int horizon_server_open_device( const struct horizon_open_file_object_request *request,
+                                                void *device, unsigned int *handle )
+{
+    struct horizon_server_handle_entry *entry;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if ((entry = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_DEVICE )))
+    {
+        entry->object->device_file = device;
+        entry->object->file_fd = -1;
+        entry->object->file_access = request->access;
+        entry->object->file_options = request->options;
+        entry->object->signaled = 1;
+        *handle = entry->handle;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (entry) return HORIZON_STATUS_SUCCESS;
+    wine_nx_hid_close( device );
+    return HORIZON_STATUS_NO_MEMORY;
+}
+
 static int horizon_server_handle_open_file_object( struct horizon_server_connection *connection,
                                                    const unsigned char *message,
                                                    const unsigned char *data, unsigned int data_size )
@@ -14625,8 +14688,14 @@ static int horizon_server_handle_open_file_object( struct horizon_server_connect
     unsigned int chars = data_size / 2;
     int is_afd = 0;
     int is_nsi = horizon_nsi_device_name( data, data_size );
+    void *device;
 
     memset( &reply, 0, sizeof(reply) );
+    if (wine_nx_hid_open && (device = wine_nx_hid_open( (const void *)data, data_size )))
+    {
+        reply.header.error = horizon_server_open_device( request, device, &reply.handle );
+        return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+    }
     if (horizon_null_device_name( data, data_size ))
     {
         reply.header.error = horizon_server_open_null_device( request, &reply.handle );
@@ -15299,6 +15368,156 @@ static void horizon_server_ioctl_done( unsigned int tid, const struct horizon_as
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 }
 
+/* A file is signalled when its I/O ends, which is what a ReadFile on one opened
+ * without FILE_FLAG_OVERLAPPED waits for. */
+static void horizon_server_device_signal_locked( unsigned int handle, int signaled )
+{
+    struct horizon_server_object *device;
+
+    if (horizon_server_find_typed_object_locked( handle, HORIZON_SERVER_OBJECT_DEVICE, &device ) ||
+        device->signaled == signaled) return;
+    device->signaled = signaled;
+    if (signaled) horizon_sync_notify_object_locked( device, 1 );
+}
+
+/* There may be something for the reads waiting on devices: each takes one
+ * report of its own file's. The thread that started a read finishes it, or any
+ * other once it has waited a while, which nothing else watches for here: the
+ * runtime calls this as often as it looks at the controller. */
+void wine_nx_device_reports(void)
+{
+    struct horizon_async *async;
+    int notify = 0;
+
+    if (!__atomic_load_n( &horizon_asyncs.head, __ATOMIC_RELAXED )) return;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    for (async = horizon_asyncs.head; async; async = async->next)
+    {
+        struct horizon_server_object *device;
+        unsigned int status;
+
+        if (async->kind != HORIZON_ASYNC_DEVICE_READ || async->state != HORIZON_ASYNC_QUEUED) continue;
+        if (horizon_server_find_typed_object_locked( async->sock, HORIZON_SERVER_OBJECT_DEVICE, &device )) continue;
+        if ((status = wine_nx_hid_read( device->device_file, async->out, async->recv_len,
+                                        &async->out_size )) == HORIZON_STATUS_PENDING) continue;
+        async->out_status = status;
+        async->out_info = async->out_size;
+        horizon_async_ready( &horizon_asyncs, async, HORIZON_STATUS_ALERTED, horizon_async_now() );
+        notify = 1;
+    }
+    if (notify || horizon_async_any_stale( &horizon_asyncs, horizon_async_now(), HORIZON_ASYNC_STALE ))
+        horizon_sync_notify_async_locked();
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+
+static int horizon_server_handle_device_read( struct horizon_server_connection *connection,
+                                              const unsigned char *message )
+{
+    const struct horizon_device_io_request *request = (const void *)message;
+    struct horizon_device_io_reply reply;
+    struct horizon_server_object *device;
+    struct horizon_async *async;
+    unsigned int max = min( request->header.reply_size, 0x10000 ), size = 0, status;
+    unsigned char *out;
+    int ret;
+
+    memset( &reply, 0, sizeof(reply) );
+    if (!(out = malloc( max + 1 ))) return horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_NO_MEMORY );
+    horizon_server_ioctl_start( &request->async );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!(status = horizon_server_find_typed_object_locked( request->async.handle, HORIZON_SERVER_OBJECT_DEVICE,
+                                                            &device )))
+    {
+        status = wine_nx_hid_read( device->device_file, out, max, &size );
+        if (status != HORIZON_STATUS_PENDING) horizon_server_device_signal_locked( request->async.handle, 1 );
+        else if ((async = horizon_server_async_create_locked( connection, &request->async, HORIZON_ASYNC_READ,
+                                                              HORIZON_ASYNC_DEVICE_READ )))
+        {
+            async->out = out;  /* for the report that ends it */
+            async->recv_len = max;
+            async->state = HORIZON_ASYNC_QUEUED;
+            async->pending = 1;
+            out = NULL;
+            horizon_server_device_signal_locked( request->async.handle, 0 );
+        }
+        else status = HORIZON_STATUS_NO_MEMORY;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (status != HORIZON_STATUS_PENDING) horizon_server_ioctl_done( connection->tid, &request->async, status, size );
+    reply.header.error = status;
+    reply.header.reply_size = size;
+    ret = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), size ? out : NULL, size );
+    free( out );
+    return ret;
+}
+
+static int horizon_server_handle_device_write( struct horizon_server_connection *connection,
+                                               const unsigned char *message,
+                                               const unsigned char *data, unsigned int data_size )
+{
+    const struct horizon_device_io_request *request = (const void *)message;
+    struct horizon_device_io_reply reply;
+    struct horizon_server_object *device;
+    unsigned int status;
+
+    memset( &reply, 0, sizeof(reply) );
+    horizon_server_ioctl_start( &request->async );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!(status = horizon_server_find_typed_object_locked( request->async.handle, HORIZON_SERVER_OBJECT_DEVICE,
+                                                            &device )))
+        status = wine_nx_hid_write( device->device_file, data, data_size, &reply.size );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    horizon_server_ioctl_done( connection->tid, &request->async, status, reply.size );
+    reply.header.error = status;
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+static int horizon_server_is_device( unsigned int handle )
+{
+    struct horizon_server_object *device;
+    int ret;
+
+    if (!wine_nx_hid_open) return 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    ret = !horizon_server_find_typed_object_locked( handle, HORIZON_SERVER_OBJECT_DEVICE, &device );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return ret;
+}
+
+static int horizon_server_handle_device_ioctl( struct horizon_server_connection *connection,
+                                               const struct horizon_ioctl_request *request,
+                                               const unsigned char *data, unsigned int data_size )
+{
+    struct horizon_ioctl_reply reply;
+    struct horizon_server_object *device;
+    unsigned int max = min( request->header.reply_size, 0x10000 ), in_size = data_size, size = 0, status;
+    unsigned char *out;
+    int ret;
+
+    memset( &reply, 0, sizeof(reply) );
+    if (!(out = calloc( 1, max + 1 ))) return horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_NO_MEMORY );
+    if ((request->code & 3) && data_size >= request->header.reply_size)
+    {
+        /* Not METHOD_BUFFERED: what the output buffer holds comes after the input. */
+        in_size = data_size - request->header.reply_size;
+        if (max) memcpy( out, data + in_size, max );
+    }
+    horizon_server_ioctl_start( &request->async );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!(status = horizon_server_find_typed_object_locked( request->async.handle, HORIZON_SERVER_OBJECT_DEVICE,
+                                                            &device )))
+        status = wine_nx_hid_ioctl( device->device_file, request->code, data, in_size, out, max, &size );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (HORIZON_NT_ERROR( status )) size = 0;
+    else if (size > max) size = max;
+    horizon_server_ioctl_done( connection->tid, &request->async, status, size );
+    reply.header.error = status;
+    reply.header.reply_size = size;
+    ret = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), size ? out : NULL, size );
+    free( out );
+    return ret;
+}
+
 static int horizon_server_handle_nsi_ioctl( struct horizon_server_connection *connection,
                                            const struct horizon_ioctl_request *request,
                                            const unsigned char *data, unsigned int data_size )
@@ -15427,6 +15646,8 @@ static int horizon_server_handle_ioctl( struct horizon_server_connection *connec
     unsigned int out_max = request->header.reply_size;
     unsigned int status;
 
+    if (horizon_server_is_device( handle ))
+        return horizon_server_handle_device_ioctl( connection, request, data, data_size );
     if ((request->code & 0xfffff000) == 0x00121000) /* Wine's private NSI ioctls */
         return horizon_server_handle_nsi_ioctl( connection, request, data, data_size );
     if ((request->code >> 16) == 0x11) /* FILE_DEVICE_NAMED_PIPE */
@@ -16832,6 +17053,8 @@ static unsigned int horizon_server_find_io_object_locked( unsigned int handle, s
         status = horizon_server_find_typed_object_locked( handle, HORIZON_SERVER_OBJECT_NSI, object );
     if (status == HORIZON_STATUS_OBJECT_TYPE_MISMATCH)
         status = horizon_server_find_typed_object_locked( handle, HORIZON_SERVER_OBJECT_NAMED_PIPE, object );
+    if (status == HORIZON_STATUS_OBJECT_TYPE_MISMATCH)
+        status = horizon_server_find_typed_object_locked( handle, HORIZON_SERVER_OBJECT_DEVICE, object );
     return status;
 }
 
@@ -17631,6 +17854,7 @@ static void horizon_async_finish_locked( struct horizon_async *async, unsigned i
         event->object->signaled = 1;
         horizon_sync_notify_object_locked( event->object, 1 );
     }
+    if (async->kind == HORIZON_ASYNC_DEVICE_READ) horizon_server_device_signal_locked( async->sock, 1 );
     if (async->pending) horizon_report_async( "done", async, status );
 }
 
@@ -18053,6 +18277,13 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
         case HORIZON_REQ_IOCTL:
             status = horizon_server_handle_ioctl( connection, message, request_data,
                                                   header->request_size );
+            break;
+        case HORIZON_REQ_READ:
+            status = horizon_server_handle_device_read( connection, message );
+            break;
+        case HORIZON_REQ_WRITE:
+            status = horizon_server_handle_device_write( connection, message, request_data,
+                                                         header->request_size );
             break;
         case HORIZON_REQ_CREATE_NAMED_PIPE:
             status = horizon_server_handle_create_named_pipe( connection, message, request_data,
