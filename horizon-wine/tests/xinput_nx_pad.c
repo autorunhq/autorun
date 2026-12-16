@@ -19,6 +19,16 @@ int padIsConnected(PadState *pad) { (void)pad; return mock_connected; }
 HidAnalogStickState padGetStickPos(PadState *pad, int index) { (void)pad; return mock_sticks[index]; }
 u64 padGetButtons(PadState *pad) { (void)pad; return mock_buttons; }
 u64 armGetSystemTick(void) { return mock_tick; }
+u32 padGetStyleSet(const PadState *pad) { (void)pad; return 4; }
+static float mock_turn[2];
+int wine_nx_gyro_velocity( const struct input_profile *profile, u32 style, u64 held, float *right, float *down )
+{
+    assert( profile == &wine_nx_input_profile && style == 4 );
+    if (!input_gyro_active( profile, held )) return 0;
+    *right = mock_turn[0];
+    *down = mock_turn[1];
+    return 1;
+}
 static int mock_keyboard;
 int wine_nx_osk_visible( void ) { return mock_keyboard; }
 
@@ -106,6 +116,20 @@ int main(void)
         mock_buttons = NX_PAD_MINUS | NX_PAD_STICKR;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(!state.state.Gamepad.wButtons);
+        /* Turning the controller while its button is held is the right stick
+         * as well; the game still has the button. */
+        mock_sticks[1] = (HidAnalogStickState){0, 0};
+        mock_turn[0] = 0.2f;
+        mock_buttons = NX_PAD_ZL;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!state.state.Gamepad.sThumbRX && !state.state.Gamepad.sThumbRY);
+        wine_nx_input_profile.gyro = INPUT_GYRO_HELD;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(state.state.Gamepad.sThumbRX > 4600 && !state.state.Gamepad.sThumbRY);
+        assert(state.state.Gamepad.bLeftTrigger == 255);
+        mock_buttons = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!state.state.Gamepad.sThumbRX);
         state.index = 1;
         state.connected = 1;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);

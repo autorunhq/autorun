@@ -56,28 +56,36 @@ static inline void pointer_cursor_place( struct pointer_cursor *c, double x, dou
     c->y = y < 0 ? 0 : y > c->height - 1 ? c->height - 1 : y;
 }
 
+/* Move at dx, dy pixels per second for elapsed_ns. Returns nonzero when the
+ * whole-pixel position changed. */
+static inline int pointer_cursor_turn( struct pointer_cursor *c, double dx, double dy, unsigned long long elapsed_ns )
+{
+    int old_x = (int)c->x, old_y = (int)c->y;
+
+    if (elapsed_ns > POINTER_CURSOR_MAX_STEP_NS) elapsed_ns = POINTER_CURSOR_MAX_STEP_NS;
+    dx *= (double)elapsed_ns / 1e9;
+    dy *= (double)elapsed_ns / 1e9;
+    c->motion_x += dx;
+    c->motion_y += dy;
+    pointer_cursor_place( c, c->x + dx, c->y + dy );
+    return (int)c->x != old_x || (int)c->y != old_y;
+}
+
 /* Move by the stick deflection (libnx axes: y up) held for elapsed_ns.
  * Returns nonzero when the whole-pixel position changed. */
 static inline int pointer_cursor_step( struct pointer_cursor *c, int stick_x, int stick_y,
                                        unsigned long long elapsed_ns )
 {
-    int old_x = (int)c->x, old_y = (int)c->y;
     double dx = stick_x, dy = -(double)stick_y;
-    double deflection = sqrt( dx * dx + dy * dy ), tilt, distance, speed;
+    double deflection = sqrt( dx * dx + dy * dy ), tilt, speed;
 
     if (deflection <= POINTER_CURSOR_DEAD_ZONE) return 0;
-    if (elapsed_ns > POINTER_CURSOR_MAX_STEP_NS) elapsed_ns = POINTER_CURSOR_MAX_STEP_NS;
     tilt = (deflection - POINTER_CURSOR_DEAD_ZONE) / (POINTER_CURSOR_STICK_MAX - POINTER_CURSOR_DEAD_ZONE);
     if (tilt > 1) tilt = 1;
     /* The caller's speed, or the built-in one when it left it at zero. */
     speed = c->speed > 0 ? c->speed : POINTER_CURSOR_SPEED;
-    distance = speed * tilt * tilt * (double)elapsed_ns / 1e9;
-    dx = dx / deflection * distance;
-    dy = dy / deflection * distance;
-    c->motion_x += dx;
-    c->motion_y += dy;
-    pointer_cursor_place( c, c->x + dx, c->y + dy );
-    return (int)c->x != old_x || (int)c->y != old_y;
+    speed *= tilt * tilt;
+    return pointer_cursor_turn( c, dx / deflection * speed, dy / deflection * speed, elapsed_ns );
 }
 
 /* The program moved the cursor to x, y (SetCursorPos) after Wine was last

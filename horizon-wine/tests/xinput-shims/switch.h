@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 typedef uint64_t u64;
+typedef uint32_t u32;
 typedef struct PadState { unsigned int unused; } PadState;
 typedef struct HidAnalogStickState { int x, y; } HidAnalogStickState;
 
@@ -34,6 +35,7 @@ void padUpdate(PadState *pad);
 int padIsConnected(PadState *pad);
 HidAnalogStickState padGetStickPos(PadState *pad, int index);
 u64 padGetButtons(PadState *pad);
+u32 padGetStyleSet(const PadState *pad);
 u64 armGetSystemTick(void);
 
 #endif

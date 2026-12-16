@@ -41,6 +41,7 @@
 #include "fex_options.h"
 #include "dxvk_options.h"
 #include "input_profile.h"
+#include "gyro_aim.h"
 #include "config_json.h"
 #include "pointer_cursor.h"
 #include "compositor.h"
@@ -899,6 +900,8 @@ int wine_nx_loupe_state( int *x, int *y, int *width, int *height, int *zoom )
     return shown;
 }
 
+int wine_nx_gyro_velocity( const struct input_profile *profile, u32 style, u64 held, float *right, float *down );  /* gyro.c */
+
 int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
 {
     HidTouchScreenState touch = {0};
@@ -1024,6 +1027,14 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
         /* The profile's mouse-speed scales the built-in cursor speed. */
         wine_nx_pointer.speed = POINTER_CURSOR_SPEED * profile->mouse_speed / 100.0;
         moved |= pointer_cursor_step( &wine_nx_pointer, output.mouse_x, output.mouse_y, elapsed );
+        if (padIsConnected( &wine_nx_pad ))
+        {
+            float right, down;
+
+            if (wine_nx_gyro_velocity( profile, padGetStyleSet( &wine_nx_pad ), raw.buttons, &right, &down ))
+                moved |= pointer_cursor_turn( &wine_nx_pointer, right * GYRO_AIM_POINTER_SPEED,
+                                              down * GYRO_AIM_POINTER_SPEED, elapsed );
+        }
     }
     input_key_edges_update( &runtime_key_edges, output.keys );
     memcpy( runtime_key_repeat, output.repeat, sizeof(runtime_key_repeat) );

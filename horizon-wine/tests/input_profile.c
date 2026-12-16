@@ -69,6 +69,28 @@ static void mapping( void )
     launcher_kv_set(&kv, "mouse-speed", "9999");   /* out of range: the value in hand stays */
     input_profile_apply(&p, &kv);
     assert(p.mouse_speed == 200);
+    assert(p.gyro == INPUT_GYRO_OFF && !input_gyro_active(&p, ~0ull));
+    assert(p.gyro_button == INPUT_GYRO_BUTTON_DEFAULT && !strcmp(input_sources[p.gyro_button].name, "ZL"));
+    assert(p.gyro_speed == 100 && p.gyro_joycon == INPUT_GYRO_RIGHT);
+    launcher_kv_set(&kv, "gyro", "2");
+    launcher_kv_set(&kv, "gyro-button", "3");
+    launcher_kv_set(&kv, "gyro-speed", "150");
+    launcher_kv_set(&kv, "gyro-joycon", "1");
+    input_profile_apply(&p, &kv);
+    assert(p.gyro == INPUT_GYRO_HELD && p.gyro_speed == 150 && p.gyro_joycon == INPUT_GYRO_LEFT);
+    assert(input_gyro_active(&p, input_sources[3].button | 1) && !input_gyro_active(&p, ~input_sources[3].button));
+    launcher_kv_set(&kv, "gyro", "3");
+    launcher_kv_set(&kv, "gyro-button", "12");  /* the D-pad and the sticks are no choice */
+    launcher_kv_set(&kv, "gyro-speed", "0");
+    input_profile_apply(&p, &kv);
+    assert(p.gyro_button == 3 && p.gyro_speed == 150);
+    assert(!input_gyro_active(&p, input_sources[3].button) && input_gyro_active(&p, 0));
+    launcher_kv_set(&kv, "gyro", "1");
+    input_profile_apply(&p, &kv);
+    assert(input_gyro_active(&p, 0) && input_gyro_active(&p, ~0ull));
+    for (unsigned int i = 0; i < INPUT_GYRO_BUTTON_COUNT; i++) assert(input_sources[i].button);
+    for (unsigned int i = 0; i < INPUT_GYRO_SPEED_COUNT; i++)
+        assert(input_gyro_speed_values[i] >= INPUT_GYRO_SPEED_MIN && input_gyro_speed_values[i] <= INPUT_GYRO_SPEED_MAX);
     assert(p.keys[12].code[0] == 0x57 && p.keys[16].code[0] == 0x57 && !p.keys[0].count);
     launcher_kv_set(&kv, "key.LUP", "none");
     input_profile_apply(&p, &kv);

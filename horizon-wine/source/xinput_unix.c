@@ -12,10 +12,12 @@
 #include "wine/unixlib.h"
 #include "../../dlls/xinput1_3/nx_pad.h"
 #include "input_profile.h"
+#include "gyro_aim.h"
 #include "hid_gamepad.h"
 
 extern struct input_profile wine_nx_input_profile;
 extern uint64_t wine_nx_input_swallowed;
+int wine_nx_gyro_velocity( const struct input_profile *profile, u32 style, u64 held, float *right, float *down );  /* gyro.c */
 
 _Static_assert( NX_PAD_A == HidNpadButton_A && NX_PAD_B == HidNpadButton_B && NX_PAD_X == HidNpadButton_X &&
                 NX_PAD_Y == HidNpadButton_Y && NX_PAD_STICKL == HidNpadButton_StickL &&
@@ -65,7 +67,11 @@ static void nx_xinput_read( struct nx_xinput_state_params *params )
 
         raw.buttons &= ~__atomic_load_n( &wine_nx_input_swallowed, __ATOMIC_RELAXED );
         if ((raw.buttons & keyboard) == keyboard) raw.buttons &= ~keyboard;
+        float right_turn, down_turn;
+
         input_map_pad( &wine_nx_input_profile, &raw, &mapped );
+        if (wine_nx_gyro_velocity( &wine_nx_input_profile, padGetStyleSet( &pad ), raw.buttons, &right_turn, &down_turn ))
+            gyro_aim_stick( right_turn, down_turn, &mapped.axis[2], &mapped.axis[3] );
         nx_xinput_map( mapped.buttons, mapped.axis[0], mapped.axis[1], mapped.axis[2], mapped.axis[3], &gamepad );
         /* The floating keyboard has the controller while it is up (osk.c). */
         if (wine_nx_osk_visible())

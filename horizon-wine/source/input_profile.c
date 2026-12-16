@@ -30,6 +30,9 @@ const char *const input_pad_labels[INPUT_PAD_TARGET_COUNT] =
     "Right stick up", "Right stick down", "Right stick left", "Right stick right"
 };
 const char *const input_mode_labels[2] = { "Controller", "Keyboard / mouse" };
+const char *const input_gyro_labels[INPUT_GYRO_COUNT] =
+    { "Off", "On", "While the button is held", "Unless the button is held" };
+const char *const input_gyro_joycon_labels[INPUT_GYRO_JOYCON_COUNT] = { "Right", "Left" };
 static const char *const mouse_labels[] =
     { "Left click", "Right click", "Middle click", "Mouse back", "Mouse forward",
       "Wheel up", "Wheel down", "Wheel left", "Wheel right",
@@ -64,6 +67,8 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
     p->deadzone[0] = p->deadzone[1] = 5;
     p->mouse_speed = INPUT_MOUSE_SPEED_DEFAULT;
     p->keyboard_auto = !!keyboard_auto;
+    p->gyro_button = INPUT_GYRO_BUTTON_DEFAULT;
+    p->gyro_speed = INPUT_GYRO_SPEED_DEFAULT;
     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
     {
         if (i < INPUT_PAD_TARGET_COUNT) p->pad[i] = (struct input_binding){ { i + 1 }, 1 };
@@ -147,6 +152,17 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
     p->keyboard_auto = setting( kv, "keyboard-auto", p->keyboard_auto, 0, 1 );
     p->mouse_speed = setting( kv, "mouse-speed", p->mouse_speed,
                               INPUT_MOUSE_SPEED_MIN, INPUT_MOUSE_SPEED_MAX );
+    p->gyro = setting( kv, "gyro", p->gyro, INPUT_GYRO_OFF, INPUT_GYRO_COUNT - 1 );
+    p->gyro_button = setting( kv, "gyro-button", p->gyro_button, 0, INPUT_GYRO_BUTTON_COUNT - 1 );
+    p->gyro_speed = setting( kv, "gyro-speed", p->gyro_speed, INPUT_GYRO_SPEED_MIN, INPUT_GYRO_SPEED_MAX );
+    p->gyro_joycon = setting( kv, "gyro-joycon", p->gyro_joycon, 0, INPUT_GYRO_JOYCON_COUNT - 1 );
+}
+
+int input_gyro_active( const struct input_profile *p, uint64_t held )
+{
+    int down = !!(held & input_sources[p->gyro_button].button);
+
+    return p->gyro == INPUT_GYRO_ON || (p->gyro == INPUT_GYRO_HELD && down) || (p->gyro == INPUT_GYRO_NOT_HELD && !down);
 }
 
 int input_profile_global( const char *root, int keyboard_auto, struct input_profile *profile,

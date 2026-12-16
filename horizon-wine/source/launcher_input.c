@@ -517,6 +517,11 @@ static const struct
     { "left-deadzone", "Left stick deadzone", "Ignore small movements near the stick centre." },
     { "right-deadzone", "Right stick deadzone", "Ignore small movements near the stick centre." },
     { "mouse-speed", "Mouse speed", "How fast the analog stick moves the mouse pointer." },
+    { "gyro", "Gyro aiming", "Turning the controller or the console moves the mouse, or the right stick in controller "
+      "mode." },
+    { "gyro-button", "Gyro button", "The button that turns gyro aiming on or off while it is held. The game sees it too." },
+    { "gyro-speed", "Gyro speed", "How far a turn of the controller aims." },
+    { "gyro-joycon", "Gyro Joy-Con", "The one that aims when the two are held apart." },
 };
 
 static int option_count( int row )
@@ -524,6 +529,10 @@ static int option_count( int row )
     if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS) return 0;
     if (row == INPUT_ROW_MODE || row == INPUT_ROW_KEYBOARD) return 2;
     if (row == INPUT_ROW_MOUSE_SPEED) return INPUT_MOUSE_SPEED_COUNT;
+    if (row == INPUT_ROW_GYRO) return INPUT_GYRO_COUNT;
+    if (row == INPUT_ROW_GYRO_BUTTON) return INPUT_GYRO_BUTTON_COUNT;
+    if (row == INPUT_ROW_GYRO_SPEED) return INPUT_GYRO_SPEED_COUNT;
+    if (row == INPUT_ROW_GYRO_JOYCON) return INPUT_GYRO_JOYCON_COUNT;
     return 6;
 }
 
@@ -536,17 +545,22 @@ static int option_value( int row, const struct input_profile *p )
     case INPUT_ROW_LEFT_ZONE: return p->deadzone[0];
     case INPUT_ROW_RIGHT_ZONE: return p->deadzone[1];
     case INPUT_ROW_MOUSE_SPEED: return p->mouse_speed;
+    case INPUT_ROW_GYRO: return p->gyro;
+    case INPUT_ROW_GYRO_BUTTON: return p->gyro_button;
+    case INPUT_ROW_GYRO_SPEED: return p->gyro_speed;
+    case INPUT_ROW_GYRO_JOYCON: return p->gyro_joycon;
     default: return 0;
     }
 }
 
-/* The value a choice stands for: deadzones step by five, the mouse speed
- * picks from its own table, anything else is the index itself. */
+/* The value a choice stands for: deadzones step by five, the speeds pick from
+ * their own tables, anything else is the index itself. */
 static int option_choice_value( int row, int item )
 {
     if (row == INPUT_ROW_MODE) return item + INPUT_CONTROLLER;
     if (row == INPUT_ROW_MOUSE_SPEED) return input_mouse_speed_values[item];
-    if (row >= INPUT_ROW_LEFT_ZONE) return item * 5;
+    if (row == INPUT_ROW_GYRO_SPEED) return input_gyro_speed_values[item];
+    if (row == INPUT_ROW_LEFT_ZONE || row == INPUT_ROW_RIGHT_ZONE) return item * 5;
     return item;
 }
 
@@ -554,6 +568,9 @@ static void option_label( int row, int value, char *out, size_t size )
 {
     if (row == INPUT_ROW_MODE) snprintf(out, size, "%s", input_mode_labels[value - INPUT_CONTROLLER]);
     else if (row == INPUT_ROW_KEYBOARD) snprintf(out, size, "%s", value ? "Automatic" : "Manual");
+    else if (row == INPUT_ROW_GYRO) snprintf(out, size, "%s", input_gyro_labels[value]);
+    else if (row == INPUT_ROW_GYRO_BUTTON) snprintf(out, size, "%s", input_sources[value].label);
+    else if (row == INPUT_ROW_GYRO_JOYCON) snprintf(out, size, "%s", input_gyro_joycon_labels[value]);
     else if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS) snprintf(out, size, "Configure");
     else snprintf(out, size, "%d%%", value);
 }
@@ -575,6 +592,8 @@ int launcher_input_rows( struct ui_row *rows, const char *root, const char *prog
         rows[i].choices = option_count(i) + (program && options[i].key ? 1 : 0);
         option_label(i, option_value(i, &p), rows[i].value, sizeof(rows[i].value));
     }
+    if (p.gyro != INPUT_GYRO_HELD && p.gyro != INPUT_GYRO_NOT_HELD) rows[INPUT_ROW_GYRO_BUTTON].disabled = 1;
+    if (p.gyro == INPUT_GYRO_OFF) rows[INPUT_ROW_GYRO_SPEED].disabled = rows[INPUT_ROW_GYRO_JOYCON].disabled = 1;
     return ok;
 }
 
